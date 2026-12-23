@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0a171b"><meta name="description" content="A live, simulated cricket match centre with ball-by-ball coverage."><title>Krikbuzz Live — Match centre</title><link rel="manifest" href="/manifest.json"><link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body>
+<header class="topbar"><div class="shell top-inner"><a href="/" class="brand" aria-label="Krikbuzz Live home"><span class="brand-mark">K</span><span>Krikbuzz<span class="brand-accent">Live</span></span></a><div class="top-actions"><span id="connection" class="connection" role="status">Connecting…</span><button id="theme" class="icon-button" aria-label="Toggle colour theme">◐</button><button id="account" class="button outline">Sign in</button></div></div></header>
+<main class="shell main">
+<div class="match-head"><div><span class="eyebrow">T20 · MATCH CENTRE</span><h1>Bengaluru vs Mumbai</h1></div><span class="demo">Simulated match</span></div>
+<section class="scoreboard" aria-label="Live scoreboard">
+<div class="score-top"><span class="live-dot" id="match-status">LIVE</span><span id="innings-label">Innings 1 of 2</span><span id="match-cycle">Match 1</span><button id="wicket-alerts" class="alert-button" hidden>Wicket alerts</button></div>
+<div class="score-body"><div class="team"><div class="crest bgl">B</div><div><strong>Bengaluru Blazers</strong><span id="score-bgl" class="score">—</span><small id="overs-bgl">Waiting for play</small></div></div><span class="versus">VS</span><div class="team right"><div class="crest mum">M</div><div><strong>Mumbai Tides</strong><span id="score-mum" class="score">—</span><small id="overs-mum">Yet to bat</small></div></div></div>
+<div class="match-note" id="match-note" aria-live="polite">Loading match…</div>
+<progress id="chase" hidden aria-label="Runs scored toward target" max="1" value="0"></progress><div class="stats"><div><small>Run rate</small><strong id="rate">—</strong></div><div><small>Overs played</small><strong id="current-over">—</strong></div><div><small id="pace-label">Extras</small><strong id="pace">—</strong></div><div><small>Last 6 deliveries</small><div id="recent" class="recent">—</div></div></div>
+</section>
+<nav class="tabs" aria-label="Match sections"><button class="tab active" data-target="overview">Overview</button><button class="tab" data-target="analytics">Analytics</button><button class="tab" data-target="scorecard">Scorecard</button><button class="tab" data-target="fan-zone">Fan zone</button><button class="tab" data-target="ask-panel">Ask the match</button></nav>
+<section id="analytics" class="insight-grid" aria-label="Match analytics">
+<div class="panel graph">
+<div class="panel-head"><div><h2>Runs per over</h2><p id="graph-context">Waiting for play</p></div>
+<select id="graph-innings" aria-label="Chart innings"><option value="auto">Follow live</option><option value="1">Innings 1</option><option value="2">Innings 2</option></select></div>
+<div id="bars" role="group" aria-label="Choose an over to review deliveries"></div>
+<div class="chart-foot"><span>● Wicket</span><span id="best-over"></span></div>
+</div>
+<div class="panel crease">
+<div class="panel-head"><div><h2 id="crease-title">At the crease</h2><p id="pair">Waiting for play</p></div><span class="tag" id="batting-id">—</span></div>
+<div id="pair-list"></div><div id="leading"></div>
+</div></section>
+<div class="layout">
+<div class="primary">
+<section class="panel" id="overview"><div class="panel-head"><div><h2>Ball by ball</h2><p>Latest deliveries first</p></div><span class="tag" id="seq">Seq —</span></div><div class="history-actions">
+<button id="history-open" class="text-button">Browse all deliveries</button>
+<button id="recovery" class="text-button" hidden></button>
+</div>
+<dialog id="archive" aria-labelledby="archive-title">
+<div class="panel-head"><h2 id="archive-title">Delivery history</h2><button id="close-history" class="icon-button" aria-label="Close history">×</button></div>
+<form id="search-history">
+<label>Match<input id="match-filter" type="number" min="1" placeholder="All"></label>
+<label>Innings<select id="innings-filter"><option value="">Both</option><option>1</option><option>2</option></select></label>
+<label>Over<input id="over-filter" type="number" min="1" max="20" placeholder="All"></label>
+<label>After sequence<input id="after-filter" type="number" min="0" placeholder="Any"></label>
+<button class="button">Show deliveries</button>
+</form>
+<p id="history-info" role="status"></p>
+<div id="history-list"></div>
+<button id="more-history" class="button outline full" hidden>Load older deliveries</button>
+</dialog>
+<div id="feed" class="feed" role="log" aria-label="Ball-by-ball commentary"><p class="empty">Waiting for the first delivery…</p></div></section>
+<section class="panel" id="scorecard"><div class="panel-head"><div><h2>Scorecard</h2><p id="batting-team">Current batting innings</p></div><select id="innings-select" aria-label="Select innings"><option value="1">Innings 1</option><option value="2">Innings 2</option></select></div><div class="table-wrap"><table><thead><tr><th>Batter</th><th>R</th><th>B</th><th>4s</th><th>6s</th><th>SR</th></tr></thead><tbody id="batters"><tr><td colspan="6">Loading…</td></tr></tbody></table></div></section>
+<section class="panel" id="summary-panel"><div class="panel-head"><div><h2>Innings highlights</h2><p>Three facts from each completed innings</p></div></div><div id="summaries" class="empty">Highlights appear when an innings ends.</div></section>
+</div>
+<aside class="secondary">
+<section class="panel predictions" id="fan-zone"><div class="panel-head"><div><h2>Predict &amp; play</h2><p id="predict-label">Predict the next over</p></div><span class="trophy" aria-hidden="true">✦</span></div><div class="bucket-list"><button data-bucket="0-5">0–5 <small>runs</small></button><button data-bucket="6-10">6–10 <small>runs</small></button><button data-bucket="11+">11+ <small>runs</small></button></div><p class="rules">Exact bucket +10 · Adjacent bucket +3. One entry per over.</p><p id="predict-status" class="status" role="status"></p></section>
+<section class="panel" id="rank-panel"><div class="panel-head"><div><h2>Leaderboard</h2><p>Points earned this match</p></div></div><ol id="leaderboard" class="leaderboard"><li class="empty">No predictions scored yet.</li></ol></section>
+<section class="panel" id="ask-panel"><div class="panel-head"><div><h2>Ask the match</h2><p>Answers grounded in match data</p></div><span class="ai-mark" aria-hidden="true">✧</span></div><div class="suggestions"><button data-question="Who is the top scorer?">Top scorer?</button><button data-question="What is the current run rate?">Run rate?</button><button data-question="What is the target?">Target?</button></div><form id="ask-form" class="inline-form"><label class="sr-only" for="question">Your question</label><input id="question" maxlength="400" placeholder="Ask about this match…" required><button class="button" type="submit">Ask</button></form><button class="text-button" id="voice" hidden>🎙 Speak your question</button><div id="answer" class="answer" role="status">Ask about the score, players or current match statistics.</div></section>
+<section class="panel" id="chat-panel"><div class="panel-head"><div><h2>Fan chat</h2><p>Live discussion · moderated</p></div></div><div id="chat" class="chat" role="log"><p class="empty">No messages yet. Start the conversation.</p></div><form id="chat-form" class="inline-form"><label class="sr-only" for="message">Chat message</label><input id="message" maxlength="300" placeholder="Say something…" required><button class="button" type="submit">Send</button></form><p class="status" id="chat-status" role="status"></p></section>
+</aside></div>
+<footer><span>Krikbuzz Live · India AI Open</span><span>Fictional teams and simulated cricket data. Not a real fixture.</span></footer>
+</main>
+<dialog id="auth-dialog"><form id="auth-form"><div class="panel-head"><h2 id="auth-heading">Sign in</h2><button id="close-auth" type="button" class="icon-button" aria-label="Close">×</button></div><p>Join the match to predict scores and chat.</p><label id="name-label" hidden>Name<input id="name" maxlength="50" autocomplete="name"></label><label>Email<input id="email" type="email" autocomplete="email" required></label><label>Password<input id="password" type="password" minlength="8" autocomplete="current-password" required></label><button class="button full" type="submit" id="auth-submit">Sign in</button><button type="button" class="text-button full" id="auth-toggle">New fan? Create account</button><p id="auth-error" role="status" class="status"></p></form></dialog>
+<div id="toast" class="toast" role="status" hidden></div>
+</body></html>

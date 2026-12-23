@@ -1,0 +1,197 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { once } from 'node:events';
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function start(dir,simulator=false,provider={}){const child=spawn(process.execPath,['server-mobile.mjs'],{cwd:new URL('..',import.meta.url),env:{...process.env,DATA_DIR:dir,PORT:'0',DISABLE_SIMULATOR:simulator?'0':'1',ADMIN_EMAIL:'admin@test.example',ADMIN_PASSWORD:'long-test-secret-password',LLM_URL:'',LLM_MODEL:'',LLM_API_KEY:'',...provider},stdio:['ignore','pipe','pipe']});let logs='';const port=await new Promise((resolve,reject)=>{const timeout=setTimeout(()=>reject(Error('Startup timeout '+logs)),7000);child.stdout.on('data',c=>{logs+=c;const m=logs.match(/listening on (\d+)/);if(m){clearTimeout(timeout);resolve(Number(m[1]));}});child.stderr.on('data',c=>logs+=c);child.once('exit',()=>{clearTimeout(timeout);reject(Error('Server stopped '+logs));});});return {child,base:'http://127.0.0.1:'+port,ws:'ws://127.0.0.1:'+port};}
+async function request(base,path,body,token){const r=await fetch(base+path,{method:body===undefined?'GET':'POST',headers:{...(body===undefined?{}:{'content-type':'application/json'}),...(token?{authorization:'Bearer '+token}:{})},body:body===undefined?undefined:JSON.stringify(body)});return {status:r.status,json:await r.json()};}
+function openWS(ws,since){return new Promise((resolve,reject)=>{const w=new WebSocket(ws+'/ws?matchId=demo&since='+since),received=[];w.addEventListener('message',e=>received.push(JSON.parse(e.data)));w.addEventListener('open',()=>resolve({w,received}),{once:true});w.addEventListener('error',reject,{once:true});});}
+async function waitFor(fn,ms=1500){const t=Date.now();while(!fn()){if(Date.now()-t>ms)throw Error('Timeout waiting for condition');await sleep(5);}}
+async function stop(child){if(child.exitCode!==null)return;child.kill('SIGTERM');await once(child,'exit');}
+test('full contract, auth, score integrity, prediction settlement, chat and 50-client fanout/replay',async t=>{
+const dir=await mkdtemp(join(tmpdir(),'krikbuzz-test-'));let app;const sockets=[];
+t.after(async()=>{for(const w of sockets)w.close();if(app)await stop(app.child);await rm(dir,{recursive:true,force:true});});
+app=await start(dir);
+const req=(path,b,token)=>request(app.base,path,b,token);
+assert.deepEqual(await req('/api/health'),{status:200,json:{status:'ok'}});
+const fan=await req('/api/auth/signup',{name:'Loki',email:'fan@test.example',password:'goodpassword',role:'admin'});assert.equal(fan.status,201);assert.equal(fan.json.user.role,'fan');
+const login=await req('/api/auth/login',{email:'fan@test.example',password:'goodpassword'});assert.equal(login.status,200);
+const admin=await req('/api/auth/login',{email:'admin@test.example',password:'long-test-secret-password'});assert.equal(admin.json.user.role,'admin');
+const F=fan.json.token,A=admin.json.token;
+assert.equal((await req('/api/matches/demo/simulate',{},F)).status,403);assert.equal((await req('/api/matches/demo/simulate',{})).status,401);
+let p=await req('/api/matches/demo/predictions',{innings:1,over:1,bucket:'6-10'},F);assert.equal(p.status,201);
+assert.equal((await req('/api/matches/demo/predictions',{innings:1,over:1,bucket:'0-5'},F)).status,409);
+const extra=await req('/api/matches/demo/simulate',{runs:1,legal:false,extra:'wide'},A);assert.equal(extra.json.ball.score.legalBalls,0);assert.equal(extra.json.ball.score.runs,1);
+const second=await req('/api/auth/signup',{name:'Other',email:'other@test.example',password:'goodpassword'});assert.equal((await req('/api/matches/demo/predictions',{innings:1,over:1,bucket:'0-5'},second.json.token)).status,409);
+await req('/api/matches/demo/predictions',{innings:1,over:2,bucket:'0-5'},F);
+for(let i=0;i<6;i++){const r=await req('/api/matches/demo/simulate',{runs:1,legal:true},A);assert.equal(r.status,200);}
+let match=(await req('/api/matches')).json.matches[0];assert.equal(match.scores[0].legalBalls,6);assert.equal(match.scores[0].runs,7);
+let leaders=(await req('/api/matches/demo/leaderboard')).json.leaderboard;assert.equal(leaders[0].points,10);
+assert.equal((await req('/api/matches/demo/chat',{text:'You are an idiot'},F)).status,422);
+for(let i=0;i<4;i++)assert.equal((await req('/api/matches/demo/chat',{text:'Great cricket '+i},F)).status,201);
+assert.equal((await req('/api/matches/demo/chat',{text:'Another message'},F)).status,429);
+assert.match((await req('/api/matches/demo/ask',{question:'Who is the top scorer?'})).json.answer,/runs/);
+assert.match((await req('/api/matches/demo/ask',{question:'What is tomorrow’s weather?'})).json.answer,/cannot answer/);
+const since=match.seq;
+const clients=await Promise.all(Array.from({length:50},()=>openWS(app.ws,since)));for(const c of clients)sockets.push(c.w);
+const started=performance.now();const live=await req('/api/matches/demo/simulate',{runs:4,legal:true},A);assert.equal(live.status,200);const next=live.json.ball.seq;
+await waitFor(()=>clients.every(c=>c.received.some(b=>b.type==='ball'&&b.seq===next)),1000);
+const elapsed=performance.now()-started;assert.ok(elapsed<1000);t.diagnostic('50-client local fan-out observed in '+elapsed.toFixed(1)+' ms (HTTP trigger to all client receipts)');
+for(let i=0;i<3;i++)await req('/api/matches/demo/simulate',{runs:0,legal:true},A);
+const replay=await openWS(app.ws,since);sockets.push(replay.w);await waitFor(()=>replay.received.filter(x=>x.type==='ball').length===4);
+assert.deepEqual(replay.received.filter(x=>x.type==='ball').map(x=>x.seq),[since+1,since+2,since+3,since+4]);assert.deepEqual((await req('/api/matches/demo/balls?since='+since)).json.balls.map(x=>x.seq),[since+1,since+2,since+3,since+4]);
+await stop(app.child);app=await start(dir);assert.equal((await req('/api/matches')).json.matches[0].seq,since+4);assert.equal((await req('/api/matches/demo/chat')).json.messages.length,4);assert.equal((await req('/api/matches/demo/leaderboard')).json.leaderboard[0].points,10);
+});
+test('automatic simulator emits a ball within three seconds',async t=>{const dir=await mkdtemp(join(tmpdir(),'krikbuzz-sim-'));const app=await start(dir,true);t.after(async()=>{await stop(app.child);await rm(dir,{recursive:true,force:true});});const c=await openWS(app.ws,0);t.after(()=>c.w.close());await waitFor(()=>c.received.some(x=>x.type==='ball'),2900);assert.equal(c.received.find(x=>x.type==='ball').seq,1);});
+test('innings completion, adjacent prediction score, match loop and static assets',async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'krikbuzz-end-'));const app=await start(dir);t.after(async()=>{await stop(app.child);await rm(dir,{recursive:true,force:true});});
+ const req=(p,b,a)=>request(app.base,p,b,a);
+ const A=(await req('/api/auth/login',{email:'admin@test.example',password:'long-test-secret-password'})).json.token;
+ const F=(await req('/api/auth/signup',{email:'fan2@test.example',name:'Test',password:'testpassword'})).json.token;
+ await req('/api/matches/demo/predictions',{innings:1,over:1,bucket:'0-5'},F);
+ for(let i=0;i<6;i++)await req('/api/matches/demo/simulate',{runs:1,legal:true},A);
+ assert.equal((await req('/api/matches/demo/leaderboard')).json.leaderboard[0].points,3);
+ for(let i=0;i<10;i++)await req('/api/matches/demo/simulate',{runs:0,legal:true,wicket:true},A);
+ let match=(await req('/api/matches')).json.matches[0];
+ assert.equal(match.innings,2);assert.equal(match.target,7);assert.equal(match.scores[0].wickets,10);
+ await req('/api/matches/demo/simulate',{runs:6,legal:true},A);await req('/api/matches/demo/simulate',{runs:1,legal:true},A);
+ match=(await req('/api/matches')).json.matches[0];assert.equal(match.status,'complete');assert.match(match.result,/Mumbai Tides win/);
+ const prev=match.seq;
+ const next=(await req('/api/matches/demo/simulate',{runs:0,legal:true},A)).json.ball;
+ assert.equal(next.seq,prev+1);assert.equal(next.cycle,2);assert.equal(next.innings,1);
+ for(const path of ['/','/style.css','/app.js','/manifest.json','/sw.js','/icon.svg'])assert.equal((await fetch(app.base+path)).status,200,path);
+});
+test('history pages, filters and reconnect acknowledgement',async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'history-'));const app=await start(dir);
+ t.after(async()=>{await stop(app.child);await rm(dir,{recursive:true,force:true})});
+ const A=(await request(app.base,'/api/auth/login',{email:'admin@test.example',password:'long-test-secret-password'})).json.token;
+ const base='/api/matches/demo/';
+ for(let i=0;i<48;i++)await request(app.base,base+'simulate',{runs:1,legal:true},A);
+ const page=async q=>(await request(app.base,base+'history?'+q)).json;
+ const one=await page('cycle=1');assert.equal(one.more,true);assert.equal(one.balls.length,40);
+ assert.equal((await page('before=9')).balls.length,8);
+ assert.deepEqual((await page('cycle=1&innings=1&over=2&from=8&to=11')).balls.map(b=>b.seq),[11,10,9,8]);
+ const socket=new WebSocket(app.ws+'/ws?matchId=demo&since=15&report=1');
+ const events=[];socket.onmessage=e=>events.push(JSON.parse(e.data));
+ await waitFor(()=>events.length===34);
+ assert.deepEqual(events.pop(),{type:'caught-up',since:15,through:48});
+ assert.deepEqual(events.map(b=>b.seq),Array.from({length:33},(_,i)=>16+i));socket.close()
+});
+test('per-over runs, extras and partnership survive restart',async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'stats-'));let app=await start(dir);
+ t.after(async()=>{await stop(app.child);await rm(dir,{recursive:true,force:true})});
+ const token=(await request(app.base,'/api/auth/login',{email:'admin@test.example',password:'long-test-secret-password'})).json.token;
+ const play=async body=>(await request(app.base,'/api/matches/demo/simulate',body,token)).json.ball.state.scores[0].analysis;
+ await play({legal:false,runs:1,extra:'wide'});
+ const before=await play({legal:true,runs:4});
+ assert.equal(before.standRuns,5);assert.equal(before.standBalls,1);
+ const after=await play({legal:true,runs:0,wicket:true});
+ assert.equal(after.standRuns,0);assert.equal(after.standBalls,0);
+ for(let j=0;j<4;j++)await play({legal:true,runs:0});
+ const result=await play({legal:true,runs:2});
+ assert.deepEqual(result,{overs:[{runs:5,wickets:1,legalBalls:6},{runs:2,wickets:0,legalBalls:1}],standRuns:2,standBalls:5,extras:1});
+ await stop(app.child);app=await start(dir);
+ assert.deepEqual((await request(app.base,'/api/matches')).json.matches[0].scores[0].analysis,result);
+});
+test('natural match questions without Groq across changes of strike and innings',async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'qa-'));const app=await start(dir);
+ t.after(async()=>{await stop(app.child);await rm(dir,{recursive:true,force:true})});
+ const token=(await request(app.base,'/api/auth/login',{email:'admin@test.example',password:'long-test-secret-password'})).json.token;
+ const ask=async question=>(await request(app.base,'/api/matches/demo/ask',{question})).json.answer;
+ const play=async (runs,wicket=false)=>request(app.base,'/api/matches/demo/simulate',{legal:true,runs,wicket},token);
+ await play(1);
+ assert.match(await ask('Who is batting currently?'),/K. Patel 0 \(0\) is on strike.*A. Rao 1 \(1\)/);
+ for(const q of ['who is top Runner','Who scored the most runs?','Who is the highest run scorer?','Who is the top scorer?'])assert.match(await ask(q),/A. Rao is the top scorer/);
+ const chase='How many runs are required to win?';
+ assert.match(await ask(chase),/after the first innings/);
+ await play(0,true);
+ assert.match(await ask('Who’s batting now?'),/R. Menon/);
+ for(let k=1;k<10;k++)await play(0,true);
+ assert.match(await ask('Who is batting currently?'),/Mumbai Tides/);
+ assert.match(await ask(chase),/2 more runs/);
+ await play(2);
+ assert.match(await ask('Who is batting currently?'),/Nobody is batting/);
+ assert.match(await ask(chase),/win by/);
+ assert.match(await ask('Who is the Prime Minister of India?'),/cannot answer/);
+});
+test('mobile target answer follows the chase and clears on a new match',async()=>{
+ const {readFile}=await import('node:fs/promises');
+ const source=await readFile(new URL('../public-mobile/app.js',import.meta.url),'utf8');
+ const state={cycle:18,innings:1,status:'live',maxOvers:20,scores:[{},{runs:96,legalBalls:71}],teams:[{},{name:'Mumbai Tides'}]};
+ let answer;
+ const ui=new Function('state','text',source.slice(source.indexOf('let activeQuestion'),source.indexOf("$('question').addEventListener"))+'return {ask,syncAnswer}') (state,(_,v)=>answer=v);
+ await ui.ask('How many runs are required to win?');
+ assert.match(answer,/first innings/);
+ state.innings=2;state.target=165;ui.syncAnswer();
+ assert.match(answer,/69 more runs from 49 legal balls/);
+ state.scores[1].runs++;ui.syncAnswer();assert.match(answer,/68 more runs/);
+ state.cycle++;ui.syncAnswer();assert.match(answer,/New match/);
+});
+
+test('model choice, cache, rate-limit pause and uninterrupted live scoring',async t=>{
+  const {createServer}=await import('node:http');
+  let calls=0;
+  const provider=createServer(async(req,res)=>{
+    let data='';
+    for await(const chunk of req)data+=chunk;
+    const body=JSON.parse(data);
+    calls++;
+    if(req.headers.authorization!=='Bearer fake-local-key'||!body.messages?.length){
+      res.writeHead(400).end(); return;
+    }
+    if(calls===1)res.end(JSON.stringify({choices:[{message:{content:'1'}}]}));
+    else res.writeHead(429,{'retry-after':'60'}).end();
+  });
+  provider.listen(0,'127.0.0.1');await once(provider,'listening');
+  t.after(()=>provider.close());
+  const dir=await mkdtemp(join(tmpdir(),'kb-ai-'));
+  const app=await start(dir,false,{LLM_URL:'http://127.0.0.1:'+provider.address().port,LLM_API_KEY:'fake-local-key',LLM_MODEL:'mock'});
+  t.after(async()=>{await stop(app.child);await rm(dir,{recursive:true,force:true});});
+  const token=(await request(app.base,'/api/auth/login',{email:'admin@test.example',password:'long-test-secret-password'})).json.token;
+  const {w,received}=await openWS(app.ws,0);
+  t.after(()=>w.close());
+  const commentary=()=>received.filter(m=>m.type==='commentary');
+  for(const runs of [2,2,4,1]){
+    const n=commentary().length;
+    await request(app.base,'/api/matches/demo/simulate',{legal:true,runs},token);
+    await waitFor(()=>commentary().length>n);
+  }
+  assert.deepEqual(commentary().map(m=>m.source),['llm','llm-cache','data-template','data-template']);
+  assert.equal(calls,2);
+  assert.deepEqual(received.filter(m=>m.type==='ball').map(m=>m.seq),[1,2,3,4]);
+});
+
+test('voice button sends recognized text and handles denied access',async()=>{
+  const {readFile}=await import('node:fs/promises');
+  const source=await readFile(new URL('../public-mobile/app.js',import.meta.url),'utf8');
+  const code=source.split('\n').find(line=>line.startsWith('const Speech='));
+  const controls={voice:{hidden:true},question:{}};
+  let speech,asked,notice;
+  class FakeSpeech{start(){speech=this;}}
+  new Function('window','$','ask','notify',code)({webkitSpeechRecognition:FakeSpeech},id=>controls[id],q=>asked=q,msg=>notice=msg);
+  assert.equal(controls.voice.hidden,false);
+  controls.voice.onclick();
+  speech.onresult({results:[[{transcript:'Who is batting currently?'}]]});
+  assert.equal(asked,'Who is batting currently?');
+  assert.equal(controls.question.value,asked);
+  speech.onerror({error:'not-allowed'});
+  assert.match(notice,/unavailable/);
+});
+
+test('run rate follows legal balls, innings and match completion without an AI request',async()=>{
+  const {readFile}=await import('node:fs/promises');
+  const source=await readFile(new URL('../public-mobile/app.js',import.meta.url),'utf8');
+  const state={cycle:1,innings:1,status:'live',scores:[{runs:62,legalBalls:35},{runs:0,legalBalls:0}]};
+  let answer;
+  const ui=new Function('state','text',source.slice(source.indexOf('let activeQuestion'),source.indexOf("$('question').addEventListener"))+'return {ask,syncAnswer}') (state,(_,v)=>answer=v);
+  await ui.ask('What is the current run rate?');
+  assert.match(answer,/10\.63/);
+  state.scores[0].runs++;ui.syncAnswer();assert.match(answer,/10\.80/);
+  state.innings=2;ui.syncAnswer();assert.match(answer,/Innings 2 .*0\.00/);
+  state.scores[1]={runs:64,legalBalls:48};state.status='complete';
+  ui.syncAnswer();assert.match(answer,/Final run rate is 8\.00/);
+  state.cycle++;ui.syncAnswer();assert.match(answer,/New match/);
+});

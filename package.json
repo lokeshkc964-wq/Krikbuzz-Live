@@ -1,0 +1,9 @@
+{
+  "name": "krikbuzz-live",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Real-time simulated cricket match centre",
+  "engines": { "node": ">=24" },
+  "scripts": { "start": "node --env-file-if-exists=.env server-mobile.mjs", "test": "node --test test/mobile.test.mjs" }
+}
