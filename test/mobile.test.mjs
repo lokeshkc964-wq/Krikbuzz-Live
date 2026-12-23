@@ -1,3 +1,5 @@
+if(process.env.TEST_DATABASE_URL && new URL(process.env.TEST_DATABASE_URL).hostname!=="127.0.0.1") throw Error("Use a disposable local PostgreSQL test database");
+import {createHash} from "node:crypto";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -6,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-async function start(dir,simulator=false,provider={}){const child=spawn(process.execPath,['server-mobile.mjs'],{cwd:new URL('..',import.meta.url),env:{...process.env,DATA_DIR:dir,PORT:'0',DISABLE_SIMULATOR:simulator?'0':'1',ADMIN_EMAIL:'admin@test.example',ADMIN_PASSWORD:'long-test-secret-password',LLM_URL:'',LLM_MODEL:'',LLM_API_KEY:'',...provider},stdio:['ignore','pipe','pipe']});let logs='';const port=await new Promise((resolve,reject)=>{const timeout=setTimeout(()=>reject(Error('Startup timeout '+logs)),7000);child.stdout.on('data',c=>{logs+=c;const m=logs.match(/listening on (\d+)/);if(m){clearTimeout(timeout);resolve(Number(m[1]));}});child.stderr.on('data',c=>logs+=c);child.once('exit',()=>{clearTimeout(timeout);reject(Error('Server stopped '+logs));});});return {child,base:'http://127.0.0.1:'+port,ws:'ws://127.0.0.1:'+port};}
+async function start(dir,simulator=false,provider={}){const child=spawn(process.execPath,['server-mobile.mjs'],{cwd:new URL('..',import.meta.url),env:{...process.env,DATABASE_URL:process.env.TEST_DATABASE_URL||'',REQUIRE_POSTGRES:'0',DATABASE_PASSWORD:'',KRIK_TEST_SCHEMA:'test_'+createHash('sha256').update(dir).digest('hex').slice(0,20),DATA_DIR:dir,PORT:'0',DISABLE_SIMULATOR:simulator?'0':'1',ADMIN_EMAIL:'admin@test.example',ADMIN_PASSWORD:'long-test-secret-password',LLM_URL:'',LLM_MODEL:'',LLM_API_KEY:'',...provider},stdio:['ignore','pipe','pipe']});let logs='';const port=await new Promise((resolve,reject)=>{const timeout=setTimeout(()=>reject(Error('Startup timeout '+logs)),7000);child.stdout.on('data',c=>{logs+=c;const m=logs.match(/listening on (\d+)/);if(m){clearTimeout(timeout);resolve(Number(m[1]));}});child.stderr.on('data',c=>logs+=c);child.once('exit',()=>{clearTimeout(timeout);reject(Error('Server stopped '+logs));});});return {child,base:'http://127.0.0.1:'+port,ws:'ws://127.0.0.1:'+port};}
 async function request(base,path,body,token){const r=await fetch(base+path,{method:body===undefined?'GET':'POST',headers:{...(body===undefined?{}:{'content-type':'application/json'}),...(token?{authorization:'Bearer '+token}:{})},body:body===undefined?undefined:JSON.stringify(body)});return {status:r.status,json:await r.json()};}
 function openWS(ws,since){return new Promise((resolve,reject)=>{const w=new WebSocket(ws+'/ws?matchId=demo&since='+since),received=[];w.addEventListener('message',e=>received.push(JSON.parse(e.data)));w.addEventListener('open',()=>resolve({w,received}),{once:true});w.addEventListener('error',reject,{once:true});});}
 async function waitFor(fn,ms=1500){const t=Date.now();while(!fn()){if(Date.now()-t>ms)throw Error('Timeout waiting for condition');await sleep(5);}}
@@ -131,7 +133,7 @@ test('mobile target answer follows the chase and clears on a new match',async()=
  state.cycle++;ui.syncAnswer();assert.match(answer,/New match/);
 });
 
-test('model choice, cache, rate-limit pause and uninterrupted live scoring',async t=>{
+test('per-ball model requests, rate-limit pause and uninterrupted live scoring',async t=>{
   const {createServer}=await import('node:http');
   let calls=0;
   const provider=createServer(async(req,res)=>{
@@ -142,7 +144,12 @@ test('model choice, cache, rate-limit pause and uninterrupted live scoring',asyn
     if(req.headers.authorization!=='Bearer fake-local-key'||!body.messages?.length){
       res.writeHead(400).end(); return;
     }
-    if(calls===1)res.end(JSON.stringify({choices:[{message:{content:'1'}}]}));
+    if(calls<3){
+      const prompt=body.messages.at(-1).content;
+      const {facts,allowed}=JSON.parse(prompt.slice(prompt.indexOf('{')));
+      if(facts.seq!==calls)res.writeHead(400).end();
+      else res.end(JSON.stringify({choices:[{message:{content:allowed.at(-1)}}]}));
+    }
     else res.writeHead(429,{'retry-after':'60'}).end();
   });
   provider.listen(0,'127.0.0.1');await once(provider,'listening');
@@ -159,8 +166,11 @@ test('model choice, cache, rate-limit pause and uninterrupted live scoring',asyn
     await request(app.base,'/api/matches/demo/simulate',{legal:true,runs},token);
     await waitFor(()=>commentary().length>n);
   }
-  assert.deepEqual(commentary().map(m=>m.source),['llm','llm-cache','data-template','data-template']);
-  assert.equal(calls,2);
+  assert.deepEqual(commentary().map(m=>m.source),['llm','llm','local-bigram','local-bigram']);
+  assert.equal(calls,3);
+  const saved=(await request(app.base,'/api/matches/demo/balls?since=0')).json.balls;
+  assert.deepEqual(saved.map(x=>x.source),commentary().map(x=>x.source));
+  assert.deepEqual(saved.map(x=>x.commentary),commentary().map(x=>x.commentary));
   assert.deepEqual(received.filter(m=>m.type==='ball').map(m=>m.seq),[1,2,3,4]);
 });
 
@@ -194,4 +204,43 @@ test('run rate follows legal balls, innings and match completion without an AI r
   state.scores[1]={runs:64,legalBalls:48};state.status='complete';
   ui.syncAnswer();assert.match(answer,/Final run rate is 8\.00/);
   state.cycle++;ui.syncAnswer();assert.match(answer,/New match/);
+});
+
+test('local commentary uses only event facts for all legal and extra delivery types',async()=>{
+  const {localLine}=await import('../commentary.mjs');
+  for(const runs of [0,1,2,3,4,6]){
+    for(const value of [0,0.31,0.7,0.999]){
+      const line=localLine({legal:true,runs,batter:'K. Patel'},()=>value);
+      assert.match(line,/K\. Patel/);
+      assert.match(line,({0:/dot|no run/i,1:/single|one run/i,2:/2 runs/,3:/3 runs/,4:/four|boundary/i,6:/six|boundary/i})[runs]);
+    }
+  }
+  for(const extra of ['wide','no-ball']){
+    assert.match(localLine({legal:false,extra,runs:1}),new RegExp(extra,'i'));
+  }
+  assert.match(localLine({legal:true,wicket:true,batter:'S. Shah'}),/S\. Shah is (out|dismissed)/);
+});
+
+test('durability across application restarts including user, chat, delivery and prediction',async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'krikbuzz-test-'));
+ let app=await start(dir);
+ t.after(async()=>{await stop(app.child); await rm(dir,{recursive:true,force:true});});
+ const credentials={name:'Restart fan',email:'restart@test.example',password:'test-only-restart'};
+ const fan=await request(app.base,'/api/auth/signup',credentials);
+ const token=fan.json.token;
+ const admin=(await request(app.base,'/api/auth/login',{email:'admin@test.example',password:'long-test-secret-password'})).json.token;
+ const hit=(path,b,auth)=>request(app.base,'/api/matches/demo/'+path,b,auth);
+ const play=()=>hit('simulate',{runs:1,legal:true},admin);
+ assert.equal((await hit('predictions',{innings:1,over:1,bucket:'6-10'},token)).status,201);
+ assert.equal((await hit('chat',{text:'Great cricket'},token)).status,201);
+ await play();
+ await stop(app.child);app=await start(dir);
+ assert.equal((await request(app.base,'/api/auth/login',credentials)).json.user.id,fan.json.user.id);
+ assert.equal((await hit('chat')).json.messages[0].text,'Great cricket');
+ assert.equal((await hit('balls?since=0')).json.balls[0].score.runs,1);
+ for(let i=0;i<5;i++)assert.equal((await play()).status,200);
+ assert.equal((await hit('leaderboard')).json.leaderboard[0].points,10);
+ await stop(app.child);app=await start(dir);
+ assert.equal((await hit('leaderboard')).json.leaderboard[0].points,10);
+ assert.equal((await hit('chat',{text:'Still here'},token)).status,201);
 });

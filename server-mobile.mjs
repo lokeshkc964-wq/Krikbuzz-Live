@@ -1,13 +1,14 @@
+import {localLine} from './commentary.mjs';
 import http from 'node:http';
-import { DatabaseSync } from 'node:sqlite';
+import {openStorage} from './storage.mjs';
 import { randomBytes, randomUUID, scryptSync, timingSafeEqual, createHmac, createHash } from 'node:crypto';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const ROOT=dirname(fileURLToPath(import.meta.url));
-const dataDir=process.env.DATA_DIR || join(ROOT,'data'); mkdirSync(dataDir,{recursive:true});
-const db=new DatabaseSync(join(dataDir,'match.sqlite'));
-db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
+const dataDir=process.env.DATA_DIR || join(ROOT,'data');
+const db=await openStorage(dataDir).catch(e=>{console.error("Storage startup failed",e.code||"Check database settings");process.exit(1);});
+await db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,email TEXT UNIQUE NOT NULL,name TEXT NOT NULL,hash TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN ('fan','admin')));
 CREATE TABLE IF NOT EXISTS balls(seq INTEGER PRIMARY KEY, body TEXT NOT NULL, commentary TEXT);
@@ -16,9 +17,9 @@ CREATE TABLE IF NOT EXISTS predictions(user_id TEXT NOT NULL REFERENCES users(id
 CREATE TABLE IF NOT EXISTS chat(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id TEXT NOT NULL REFERENCES users(id),name TEXT NOT NULL,text TEXT NOT NULL,created INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS chat_rate ON chat(user_id,created);
 CREATE TABLE IF NOT EXISTS summaries(cycle INTEGER,innings INTEGER,body TEXT,PRIMARY KEY(cycle,innings));`);
-const getSetting=k=>db.prepare('SELECT value FROM settings WHERE key=?').get(k)?.value;
+const getSetting=async k=>(await db.prepare('SELECT value FROM settings WHERE key=?').get(k))?.value;
 const setSetting=(k,v)=>db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k,v);
-const secret=process.env.JWT_SECRET||getSetting('secret')||randomBytes(48).toString('hex'); setSetting('secret',secret);
+const secret=process.env.JWT_SECRET||await getSetting('secret')||randomBytes(48).toString('hex'); await setSetting('secret',secret);
 const teams=[
  {id:'BGL',name:'Bengaluru Blazers',short:'BGL',players:['A. Rao','K. Patel','R. Menon','V. Kumar','S. Shah','J. Das','N. Roy','D. Sen','A. Singh','T. Joshi','M. Rai']},
  {id:'MUM',name:'Mumbai Tides',short:'MUM',players:['R. Kapoor','S. Iyer','P. Naik','A. Verma','M. Shah','K. Nair','D. Malik','R. Jain','S. Bose','V. Rao','N. Pal']}
@@ -26,7 +27,7 @@ const teams=[
 const MAX_OVERS=20;
 const newScore=()=>({analysis:emptyAnalysis(),runs:0,wickets:0,legalBalls:0,overRuns:0,deliveryCount:0,striker:0,nonStriker:1,nextBatter:2,batters:Array.from({length:11},()=>({runs:0,balls:0,fours:0,sixes:0,out:false})),finished:false});
 const fresh=(cycle=1,seq=0)=>({id:'demo',cycle,seq,innings:1,status:'live',scores:[newScore(),newScore()],target:null,result:null});
-let state=JSON.parse(getSetting('state')||'null')||fresh();
+let state=JSON.parse(await getSetting('state')||'null')||fresh();
 function emptyAnalysis(){
   return {overs:[],standRuns:0,standBalls:0,extras:0};
 }
@@ -48,19 +49,20 @@ function trackDelivery(stats,delivery){
 // Rebuild only the active fixture so old databases and restarts agree.
 for(const score of state.scores)score.analysis=emptyAnalysis();
 const currentRows=db.prepare("SELECT body FROM balls WHERE json_extract(body,'$.cycle')=? ORDER BY seq");
-for(const row of currentRows.iterate(state.cycle)){
+for(const row of await currentRows.all(state.cycle)){
   const ball=JSON.parse(row.body);
   trackDelivery(state.scores[ball.innings-1].analysis,ball);
 }
-const persist=()=>setSetting('state',JSON.stringify(state));
-const overview=()=>({id:'demo',name:'Bengaluru Blazers vs Mumbai Tides',teams:teams.map(({players,...t})=>t),format:'T20',simulated:true,maxOvers:MAX_OVERS,...structuredClone(state),players:teams.map(t=>t.players),serverTime:Date.now()});
+const publish=value=>{state=value;};
+const published=()=>state;
+const overview=(state=published())=>({id:'demo',name:'Bengaluru Blazers vs Mumbai Tides',teams:teams.map(({players,...t})=>t),format:'T20',simulated:true,maxOvers:MAX_OVERS,...structuredClone(state),players:teams.map(t=>t.players),serverTime:Date.now()});
 const sockets=new Set();
 function frame(payload,opcode=1){const p=Buffer.isBuffer(payload)?payload:Buffer.from(payload);let h;if(p.length<126){h=Buffer.from([0x80|opcode,p.length]);}else if(p.length<65536){h=Buffer.alloc(4);h[0]=0x80|opcode;h[1]=126;h.writeUInt16BE(p.length,2);}else{h=Buffer.alloc(10);h[0]=0x80|opcode;h[1]=127;h.writeBigUInt64BE(BigInt(p.length),2);}return Buffer.concat([h,p]);}
 async function waitDrain(socket){return new Promise(resolve=>{const done=()=>{socket.off('drain',done);socket.off('close',done);socket.off('error',done);resolve();};socket.once('drain',done);socket.once('close',done);socket.once('error',done);});}
 async function replay(socket,since,report){
   let cursor=since;
   while(!socket.destroyed&&cursor<state.seq){
-    const rows=db.prepare('SELECT body,commentary FROM balls WHERE seq>? ORDER BY seq LIMIT 100').all(cursor);
+    const rows=await db.prepare('SELECT body,commentary FROM balls WHERE seq>? ORDER BY seq LIMIT 100').all(cursor);
     if(!rows.length)break;
     for(const row of rows){
       if(socket.destroyed)return;
@@ -79,31 +81,41 @@ function broadcast(obj){const f=frame(JSON.stringify(obj));for(const s of socket
 function readFrames(socket,head){let buffer=Buffer.alloc(0);const consume=chunk=>{buffer=Buffer.concat([buffer,chunk]);if(buffer.length>131072){socket.destroy();return;}while(buffer.length>=2){const op=buffer[0]&15,masked=!!(buffer[1]&128);let n=buffer[1]&127,off=2;if(n===126){if(buffer.length<4)return;n=buffer.readUInt16BE(2);off=4;}else if(n===127){if(buffer.length<10)return;const big=buffer.readBigUInt64BE(2);if(big>65536n){socket.destroy();return;}n=Number(big);off=10;}if(!masked||n>65536){socket.destroy();return;}if(buffer.length<off+4+n)return;const mask=buffer.subarray(off,off+4),p=Buffer.from(buffer.subarray(off+4,off+4+n));for(let i=0;i<p.length;i++)p[i]^=mask[i%4];buffer=buffer.subarray(off+4+n);if(op===8){socket.end(frame(p,8));return;}if(op===9)socket.write(frame(p,10));}};socket.on('data',consume);if(head?.length)consume(head);}
 const bucketFor=r=>r<=5?'0-5':r<=10?'6-10':'11+';
 const buckets=['0-5','6-10','11+'];
-function leaderboard(){return db.prepare(`SELECT u.name,u.id AS userId,COALESCE(SUM(p.points),0) AS points,COUNT(p.points) AS scored,SUM(CASE WHEN p.points=10 THEN 1 ELSE 0 END) AS correct FROM predictions p JOIN users u ON u.id=p.user_id WHERE p.cycle=? GROUP BY u.id ORDER BY points DESC,correct DESC,u.name ASC LIMIT 100`).all(state.cycle).map((x,i)=>({...x,rank:i+1}));}
-function settle(cycle,inning,over,runs){const actual=bucketFor(runs);for(const p of db.prepare('SELECT * FROM predictions WHERE cycle=? AND innings=? AND over=? AND points IS NULL').all(cycle,inning,over)){const d=Math.abs(buckets.indexOf(actual)-buckets.indexOf(p.bucket));db.prepare('UPDATE predictions SET points=? WHERE user_id=? AND cycle=? AND innings=? AND over=?').run(d===0?10:d===1?3:0,p.user_id,cycle,inning,over);}}
+async function leaderboard(){return (await db.prepare(`SELECT u.name,u.id AS userId,COALESCE(SUM(p.points),0) AS points,COUNT(p.points) AS scored,SUM(CASE WHEN p.points=10 THEN 1 ELSE 0 END) AS correct FROM predictions p JOIN users u ON u.id=p.user_id WHERE p.cycle=? GROUP BY u.id ORDER BY points DESC,correct DESC,u.name ASC LIMIT 100`).all(state.cycle)).map((x,i)=>({...x,rank:i+1}));}
+async function settle(cycle,inning,over,runs){const actual=bucketFor(runs);for(const p of await db.prepare('SELECT * FROM predictions WHERE cycle=? AND innings=? AND over=? AND points IS NULL').all(cycle,inning,over)){const d=Math.abs(buckets.indexOf(actual)-buckets.indexOf(p.bucket));await db.prepare('UPDATE predictions SET points=? WHERE user_id=? AND cycle=? AND innings=? AND over=?').run(d===0?10:d===1?3:0,p.user_id,cycle,inning,over);}}
 const llmOn=!!(process.env.LLM_URL&&process.env.LLM_MODEL&&process.env.LLM_API_KEY);
 let aiQueue=0;
 // Local limits cover this database only. The provider may have other clients.
-const caps = { commentary: 12, summary: 6, ask: 36, chat: 36 };
+const daily=Number(process.env.COMMENTARY_DAILY_LIMIT??12);
+if(!Number.isSafeInteger(daily)||daily<0)throw Error('Invalid COMMENTARY_DAILY_LIMIT');
+await db.exec('CREATE TABLE IF NOT EXISTS model_calls (at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS model_time ON model_calls(at)');
+const caps = { commentary: daily, summary: 6, ask: 36, chat: 36 };
 const day = 86400000;
-let pauseUntil = Number(getSetting('ai-pause') || 0);
-function pauseAI(ms) {
+let pauseUntil = Number(await getSetting('ai-pause') || 0);
+async function pauseAI(ms) {
   pauseUntil = Math.max(pauseUntil, Date.now() + ms);
-  setSetting('ai-pause', String(pauseUntil));
+  await setSetting('ai-pause', String(pauseUntil));
   console.warn('AI paused until', new Date(pauseUntil).toISOString(), 'Fallback active.');
 }
-function reserveAI(kind) {
+async function reserveAI(kind) {
   const now = Date.now();
   if (!llmOn || now < pauseUntil || aiQueue >= 8) return false;
+  if(kind==='commentary'){
+    await db.prepare('DELETE FROM model_calls WHERE at<=?').run(now-day);
+    const used=(await db.prepare('SELECT COUNT(*) AS n FROM model_calls').get()).n;
+    if(used>=daily)return false;
+    await db.prepare('INSERT INTO model_calls VALUES(?)').run(now);
+    return true;
+  }
   const key = 'ai-usage-' + kind;
-  const times = JSON.parse(getSetting(key) || '[]').filter(t => now-t < day);
+  const times = JSON.parse(await getSetting(key) || '[]').filter(t => now-t < day);
   if (times.length >= caps[kind]) return false;
   times.push(now);
-  setSetting(key, JSON.stringify(times));
+  await setSetting(key, JSON.stringify(times));
   return true;
 }
 async function llm(prompt,kind='ask') {
-  if (!reserveAI(kind)) return null;
+  if (!await db.serial(()=>reserveAI(kind))) return null;
   aiQueue++;
   try {
     const response = await fetch(process.env.LLM_URL, {
@@ -124,8 +136,8 @@ async function llm(prompt,kind='ask') {
       if (response.status===429) {
         const raw=response.headers.get('retry-after');
         const wait=raw && !isNaN(Number(raw)) ? Number(raw)*1000 : Date.parse(raw||'')-Date.now();
-        pauseAI(Math.max(900000,wait||0));
-      } else pauseAI(60000);
+        await pauseAI(Math.max(900000,wait||0));
+      } else await pauseAI(60000);
       return null;
     }
     const data=await response.json();
@@ -135,64 +147,57 @@ async function llm(prompt,kind='ask') {
     return output||null;
   } catch(error) {
     console.warn('AI request failed',error.name);
-    pauseAI(60000);
+    await pauseAI(60000);
     return null;
   } finally { aiQueue--; }
 }
 function commentaryOptions(b){const player=b.batter; if(b.wicket)return [`WICKET! ${player} is out.`,`${player} departs — a wicket falls.`];if(!b.legal)return [`${b.extra==='wide'?'Wide':'No-ball'} — one extra, delivery does not count.`,`An extra for the batting side; no legal ball added.`];if(b.runs===6)return [`SIX! ${player} sends it over the boundary.`,`${player} adds six runs with a maximum.`];if(b.runs===4)return [`FOUR! ${player} finds the boundary.`,`${player} adds four runs.`];if(!b.runs)return [`Dot ball to ${player} — no run.`,`No score on this delivery.`];return [`${player} takes ${b.runs} run${b.runs===1?'':'s'}.`,`${b.runs} run${b.runs===1?'':'s'} added by ${player}.`];}
-const pendingChoices=new Set();
-async function addCommentary(b) {
-  const options=commentaryOptions(b);
-  const kind=b.wicket?'wicket':b.legal?'runs-'+b.runs:b.extra;
-  const key='commentary-v1-'+kind;
-  let choice=getSetting(key);
-  let source='llm-cache';
-  if (choice===undefined && sockets.size && !pendingChoices.has(key)) {
-    pendingChoices.add(key);
-    try {
-      const generic=commentaryOptions({...b,batter:'[batter]'});
-      const reply=await llm('Choose the clearer cricket commentary. Return only the digit 0 or 1. 0: '+generic[0]+' 1: '+generic[1],'commentary');
-      if (reply==='0'||reply==='1') {
-        choice=reply;
-        setSetting(key,choice);
-        source='llm';
-        console.log('Commentary choice saved:',kind);
-      }
-    } finally {pendingChoices.delete(key);}
+
+async function addCommentary(b){
+  // The per-delivery local line is already committed, even if this process exits.
+  const allowed=[...new Set([b.commentary,...commentaryOptions(b)])];
+  const facts={seq:b.seq,innings:b.innings,over:b.over,ball:b.ball,batter:b.batter,
+    runs:b.runs,legal:b.legal,extra:b.extra,wicket:b.wicket};
+  const prompt='Produce one line of commentary only for this cricket delivery. '+
+    'Use exactly one of the supplied grounded sentences, verbatim. Return only the sentence. '+
+    JSON.stringify({facts,allowed});
+  const result=await llm(prompt,'commentary');
+  const accepted=allowed.includes(result);
+  const line=accepted?result:b.commentary;
+  const source=accepted?'llm':'local-bigram';
+  if(accepted){
+    await db.prepare("UPDATE balls SET commentary=?, body=json_set(body, '$.source', ?, '$.commentary', ?) WHERE seq=?").run(line,source,line,b.seq);
   }
-  if (choice===undefined) source='data-template';
-  // Only the choice is cached. All names and runs come from this delivery.
-  const line=options[Number(choice||0)];
-  db.prepare('UPDATE balls SET commentary=? WHERE seq=?').run(line,b.seq);
   broadcast({type:'commentary',seq:b.seq,commentary:line,source});
 }
-async function inningsSummary(cycle,innings,score){const batting=teams[innings-1];let top=score.batters.map((x,i)=>({...x,name:batting.players[i]})).sort((a,b)=>b.runs-a.runs)[0];const facts=[`${batting.name} scored ${score.runs}/${score.wickets} in ${Math.floor(score.legalBalls/6)}.${score.legalBalls%6} overs.`,`${top.name} led the batting with ${top.runs} runs.`,`Run rate: ${score.legalBalls?(score.runs*6/score.legalBalls).toFixed(2):'0.00'}.`];const order=sockets.size?await llm('Choose the order of these three grounded highlights: respond only 012, 021, 102, 120, 201 or 210. '+JSON.stringify(facts),'summary'):null;const highlights=/^(012|021|102|120|201|210)$/.test(order||'')?[...order].map(i=>facts[Number(i)]):facts;db.prepare('INSERT OR REPLACE INTO summaries VALUES(?,?,?)').run(cycle,innings,JSON.stringify(highlights));broadcast({type:'summary',cycle,innings,highlights});}
+async function inningsSummary(cycle,innings,score){const batting=teams[innings-1];let top=score.batters.map((x,i)=>({...x,name:batting.players[i]})).sort((a,b)=>b.runs-a.runs)[0];const facts=[`${batting.name} scored ${score.runs}/${score.wickets} in ${Math.floor(score.legalBalls/6)}.${score.legalBalls%6} overs.`,`${top.name} led the batting with ${top.runs} runs.`,`Run rate: ${score.legalBalls?(score.runs*6/score.legalBalls).toFixed(2):'0.00'}.`];const order=sockets.size?await llm('Choose the order of these three grounded highlights: respond only 012, 021, 102, 120, 201 or 210. '+JSON.stringify(facts),'summary'):null;const highlights=/^(012|021|102|120|201|210)$/.test(order||'')?[...order].map(i=>facts[Number(i)]):facts;await db.prepare('INSERT OR REPLACE INTO summaries VALUES(?,?,?)').run(cycle,innings,JSON.stringify(highlights));broadcast({type:'summary',cycle,innings,highlights});}
 function chooseBall(){const r=Math.random();return r<.045?{runs:1,legal:false,extra:'wide'}:r<.065?{runs:1,legal:false,extra:'no-ball'}:r<.115?{runs:0,legal:true,wicket:true}:r<.36?{runs:0,legal:true}:r<.67?{runs:1,legal:true}:r<.78?{runs:2,legal:true}:r<.80?{runs:3,legal:true}:r<.93?{runs:4,legal:true}:{runs:6,legal:true};}
-function simulate(forced){const previous=structuredClone(state);let settled=false,ended=null,b;db.exec('BEGIN IMMEDIATE');try{if(state.status==='complete')state=fresh(state.cycle+1,state.seq);const innings=state.innings,s=state.scores[innings-1],over=Math.floor(s.legalBalls/6)+1,ballNo=s.legalBalls%6+1,player=teams[innings-1].players[s.striker],v=forced||chooseBall();const runs=v.runs,legal=v.legal,wicket=!!v.wicket;
+function simulate(forced){return db.serial(async()=>{let state=structuredClone(published());let settled=false,ended=null,b;await db.exec('BEGIN IMMEDIATE');try{if(db.postgres){const row=await db.prepare("SELECT value FROM settings WHERE key='state' FOR UPDATE").get(); if(row)state=JSON.parse(row.value);}if(state.status==='complete')state=fresh(state.cycle+1,state.seq);const innings=state.innings,s=state.scores[innings-1],over=Math.floor(s.legalBalls/6)+1,ballNo=s.legalBalls%6+1,player=teams[innings-1].players[s.striker],v=forced||chooseBall();const runs=v.runs,legal=v.legal,wicket=!!v.wicket;
 trackDelivery(s.analysis,{over,legal,runs,wicket});
 s.deliveryCount++;s.runs+=runs;s.overRuns+=runs;const batter=s.batters[s.striker];if(legal){s.legalBalls++;batter.balls++;if(!wicket){batter.runs+=runs;if(runs===4)batter.fours++;if(runs===6)batter.sixes++;}}if(wicket){batter.out=true;s.wickets++;if(s.nextBatter<11)s.striker=s.nextBatter++;}else if(legal&&runs%2===1){[s.striker,s.nonStriker]=[s.nonStriker,s.striker];}
 const overEnd=legal&&s.legalBalls%6===0;const inningsEnd=s.wickets===10||s.legalBalls>=MAX_OVERS*6||(innings===2&&s.runs>=state.target);
-if(overEnd||inningsEnd){settle(state.cycle,innings,over,s.overRuns);settled=true;s.overRuns=0;if(!inningsEnd)[s.striker,s.nonStriker]=[s.nonStriker,s.striker];}
+if(overEnd||inningsEnd){await settle(state.cycle,innings,over,s.overRuns);settled=true;s.overRuns=0;if(!inningsEnd)[s.striker,s.nonStriker]=[s.nonStriker,s.striker];}
 if(inningsEnd){s.finished=true;ended={cycle:state.cycle,innings,score:structuredClone(s)};if(innings===1){state.target=s.runs+1;state.innings=2;}else{state.status='complete';const first=state.scores[0].runs;if(s.runs>first)state.result=teams[1].name+' win by '+(10-s.wickets)+' wickets';else if(s.runs===first)state.result='Match tied';else state.result=teams[0].name+' win by '+(first-s.runs)+' runs';}}
-state.seq++;b={type:'ball',matchId:'demo',seq:state.seq,cycle:state.cycle,innings,over,ball:ballNo,legal,runs,wicket,extra:v.extra||null,batter:player,timestamp:Date.now(),score:{runs:s.runs,wickets:s.wickets,overs:`${Math.floor(s.legalBalls/6)}.${s.legalBalls%6}`,legalBalls:s.legalBalls,runRate:s.legalBalls?+(s.runs*6/s.legalBalls).toFixed(2):0},state:overview()};db.prepare('INSERT INTO balls(seq,body) VALUES(?,?)').run(b.seq,JSON.stringify(b));persist();db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');state=previous;throw e;}
-broadcast(b);if(settled)broadcast({type:'leaderboard',leaderboard:leaderboard()});void addCommentary(b);if(ended)void inningsSummary(ended.cycle,ended.innings,ended.score);return b;}
+state.seq++;b={type:'ball',matchId:'demo',seq:state.seq,cycle:state.cycle,innings,over,ball:ballNo,legal,runs,wicket,extra:v.extra||null,batter:player,timestamp:Date.now(),score:{runs:s.runs,wickets:s.wickets,overs:`${Math.floor(s.legalBalls/6)}.${s.legalBalls%6}`,legalBalls:s.legalBalls,runRate:s.legalBalls?+(s.runs*6/s.legalBalls).toFixed(2):0},state:overview(state)};b.commentary=localLine(b);b.source='local-bigram';
+await db.prepare('INSERT INTO balls(seq,body,commentary) VALUES(?,?,?)').run(b.seq,JSON.stringify(b),b.commentary);await setSetting('state',JSON.stringify(state));await db.exec('COMMIT');publish(state);}catch(e){await db.exec('ROLLBACK');throw e;}
+broadcast(b);if(settled)broadcast({type:'leaderboard',leaderboard:await leaderboard()});void addCommentary(b).catch(e=>console.error('Commentary error',e.name));if(ended)void inningsSummary(ended.cycle,ended.innings,ended.score).catch(e=>console.error('Summary error',e.name));return b;});}
 function passwordHash(p,salt=randomBytes(16).toString('hex')){return salt+':'+scryptSync(p,salt,64).toString('hex');}
 function checkPassword(p,h){const [salt,hash]=h.split(':');return timingSafeEqual(Buffer.from(hash,'hex'),Buffer.from(passwordHash(p,salt).split(':')[1],'hex'));}
 const enc=x=>Buffer.from(JSON.stringify(x)).toString('base64url');
 const signature=x=>createHmac('sha256',secret).update(x).digest('base64url');
 function token(u){const a=enc({alg:'HS256',typ:'JWT'})+'.'+enc({sub:u.id,exp:Math.floor(Date.now()/1000)+86400*7});return a+'.'+signature(a);}
-function userFrom(req){try{const x=req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];if(!x)return null;const [h,p,s]=x.split('.');const expected=signature(h+'.'+p);if(!s||s.length!==expected.length||!timingSafeEqual(Buffer.from(s),Buffer.from(expected)))return null;const c=JSON.parse(Buffer.from(p,'base64url'));if(c.exp<Date.now()/1000)return null;return db.prepare('SELECT id,email,name,role FROM users WHERE id=?').get(c.sub)||null;}catch{return null;}}
+async function userFrom(req){try{const x=req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];if(!x)return null;const [h,p,s]=x.split('.');const expected=signature(h+'.'+p);if(!s||s.length!==expected.length||!timingSafeEqual(Buffer.from(s),Buffer.from(expected)))return null;const c=JSON.parse(Buffer.from(p,'base64url'));if(c.exp<Date.now()/1000)return null;return await db.prepare('SELECT id,email,name,role FROM users WHERE id=?').get(c.sub)||null;}catch{return null;}}
 const publicUser=({id,email,name,role})=>({id,email,name,role});
-if(process.env.ADMIN_EMAIL&&process.env.ADMIN_PASSWORD){const email=process.env.ADMIN_EMAIL.toLowerCase();if(process.env.ADMIN_PASSWORD.length<12)throw Error('ADMIN_PASSWORD must be 12+ characters');db.prepare(`INSERT INTO users VALUES(?,?,?,?,?) ON CONFLICT(email) DO UPDATE SET role='admin',hash=excluded.hash`).run(randomUUID(),email,'Match administrator',passwordHash(process.env.ADMIN_PASSWORD),'admin');}
-function rowsSince(seq){return db.prepare('SELECT body,commentary FROM balls WHERE seq>? ORDER BY seq').all(seq).map(x=>({...JSON.parse(x.body),...(x.commentary?{commentary:x.commentary}:{})}));}
+if(process.env.ADMIN_EMAIL&&process.env.ADMIN_PASSWORD){const email=process.env.ADMIN_EMAIL.toLowerCase();if(process.env.ADMIN_PASSWORD.length<12)throw Error('ADMIN_PASSWORD must be 12+ characters');await db.prepare(`INSERT INTO users VALUES(?,?,?,?,?) ON CONFLICT(email) DO UPDATE SET role='admin',hash=excluded.hash`).run(randomUUID(),email,'Match administrator',passwordHash(process.env.ADMIN_PASSWORD),'admin');}
+async function rowsSince(seq){return (await db.prepare('SELECT body,commentary FROM balls WHERE seq>? ORDER BY seq').all(seq)).map(x=>({...JSON.parse(x.body),...(x.commentary?{commentary:x.commentary}:{})}));}
 function send(res,status,obj){res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'});res.end(JSON.stringify(obj));}
 const err=(res,status,error)=>send(res,status,{error});
 async function body(req){let s='';for await(const chunk of req){s+=chunk;if(s.length>16000)throw Object.assign(Error('Request too large'),{status:413});}try{return s?JSON.parse(s):{};}catch{throw Object.assign(Error('Invalid JSON'),{status:400});}}
-const auth=(req,res,admin=false)=>{const u=userFrom(req);if(!u){err(res,401,'Sign in required');return null;}if(admin&&u.role!=='admin'){err(res,403,'Admin only');return null;}return u;};
+const auth=async (req,res,admin=false)=>{const u=await userFrom(req);if(!u){err(res,401,'Sign in required');return null;}if(admin&&u.role!=='admin'){err(res,403,'Admin only');return null;}return u;};
 const abuse=/\b(fuck(?:ing|er)?|bitch|idiot|moron|asshole|bastard|kill yourself|kill (?:you|them)|hate you|stupid|slut|cunt|chutiya|madarchod|behenchod)\b/i;
 const attempts=new Map();
 async function moderate(text){if(abuse.test(text.replace(/[!@#$%^&*]/g,'')))return false;const result=await llm('Classify the following fan chat message as ALLOW or BLOCK. Block abusive insults, threats, hateful harassment or sexual abuse. Message JSON: '+JSON.stringify(text)+'. Reply only ALLOW or BLOCK.','chat');return result!=='BLOCK';}
-function facts(){const s=state.scores[state.innings-1];const names=teams[state.innings-1].players;const all=state.scores.flatMap((x,i)=>x.batters.map((b,j)=>({...b,name:teams[i].players[j]}))).sort((a,b)=>b.runs-a.runs);const rate=s.legalBalls?(s.runs*6/s.legalBalls).toFixed(2):'0.00';return {score:`${teams[state.innings-1].name}: ${s.runs}/${s.wickets} in ${Math.floor(s.legalBalls/6)}.${s.legalBalls%6} overs.`,top:all[0].runs>0?`${all[0].name} is the top scorer with ${all[0].runs} runs.`:'No batter has scored yet.',rate:`Current run rate is ${rate} runs per over.`,wickets:`${s.wickets} wickets have fallen in this innings.`,target:state.target?`The target is ${state.target} runs; ${Math.max(0,state.target-state.scores[1].runs)} more runs are needed.`:'The target will be known after the first innings.',overs:`${Math.floor(s.legalBalls/6)}.${s.legalBalls%6} overs have been bowled in the current innings.`,last:state.seq?(()=>{const row=db.prepare('SELECT body FROM balls WHERE seq=?').get(state.seq);const b=JSON.parse(row.body);return commentaryOptions(b)[0];})():'No ball has been bowled yet.',result:state.result||'The match is still in progress.'};}
+async function facts(state=published()){const s=state.scores[state.innings-1];const names=teams[state.innings-1].players;const all=state.scores.flatMap((x,i)=>x.batters.map((b,j)=>({...b,name:teams[i].players[j]}))).sort((a,b)=>b.runs-a.runs);const rate=s.legalBalls?(s.runs*6/s.legalBalls).toFixed(2):'0.00';return {score:`${teams[state.innings-1].name}: ${s.runs}/${s.wickets} in ${Math.floor(s.legalBalls/6)}.${s.legalBalls%6} overs.`,top:all[0].runs>0?`${all[0].name} is the top scorer with ${all[0].runs} runs.`:'No batter has scored yet.',rate:`Current run rate is ${rate} runs per over.`,wickets:`${s.wickets} wickets have fallen in this innings.`,target:state.target?`The target is ${state.target} runs; ${Math.max(0,state.target-state.scores[1].runs)} more runs are needed.`:'The target will be known after the first innings.',overs:`${Math.floor(s.legalBalls/6)}.${s.legalBalls%6} overs have been bowled in the current innings.`,last:state.seq?await (async()=>{const row=await db.prepare('SELECT body FROM balls WHERE seq=?').get(state.seq);const b=JSON.parse(row.body);return commentaryOptions(b)[0];})():'No ball has been bowled yet.',result:state.result||'The match is still in progress.'};}
 function battingNow(){
   if(state.status==='complete')return 'The match is over. Nobody is batting.';
   const i=state.innings-1,team=teams[i],s=state.scores[i];
@@ -200,7 +205,7 @@ function battingNow(){
   return team.name+' are batting. '+format(s.striker)+' is on strike. '+format(s.nonStriker)+' is at the non-striker’s end.';
 }
 async function answer(question){
-  const f=facts(),q=question.toLowerCase().replace(/’/g,"'").replace(/\s+/g,' ').trim();
+  const f=await facts(),q=question.toLowerCase().replace(/’/g,"'").replace(/\s+/g,' ').trim();
   f.batting=battingNow();
   if(state.status==='complete')f.target='The target was '+state.target+' runs. '+state.result+'.';
   const clean=q.replace(/[?.!]+$/,'').trim();
@@ -213,7 +218,7 @@ const mime={'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8',
 const staticFiles={'/':'index.html','/index.html':'index.html','/style.css':'style.css','/app.js':'app.js','/sw.js':'sw.js','/manifest.json':'manifest.json','/icon.svg':'icon.svg'};
 const server=http.createServer(async(req,res)=>{try{const url=new URL(req.url,'http://localhost'),path=url.pathname,m=req.method;
 if(m==='GET'&&path==='/api/health')return send(res,200,{status:'ok'});
-if(m==='POST'&&(path==='/api/auth/signup'||path==='/api/auth/login')){const b=await body(req);const email=typeof b.email==='string'?b.email.trim().toLowerCase():'',password=b.password; if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>254||typeof password!=='string'||password.length<8||password.length>128)return err(res,400,'Valid email and password (8–128 characters) required');let u=db.prepare('SELECT * FROM users WHERE email=?').get(email);if(path.endsWith('signup')){const name=typeof b.name==='string'?b.name.trim():'';if(!name||name.length>50)return err(res,400,'Name required (1–50 characters)');if(u)return err(res,409,'Email already registered');u={id:randomUUID(),email,name,role:'fan'};db.prepare('INSERT INTO users VALUES(?,?,?,?,?)').run(u.id,email,name,passwordHash(password),'fan');return send(res,201,{token:token(u),user:publicUser(u)});}if(!u||!checkPassword(password,u.hash))return err(res,401,'Invalid credentials');return send(res,200,{token:token(u),user:publicUser(u)});}
+if(m==='POST'&&(path==='/api/auth/signup'||path==='/api/auth/login')){const b=await body(req);const email=typeof b.email==='string'?b.email.trim().toLowerCase():'',password=b.password; if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>254||typeof password!=='string'||password.length<8||password.length>128)return err(res,400,'Valid email and password (8–128 characters) required');let u=await db.prepare('SELECT * FROM users WHERE email=?').get(email);if(path.endsWith('signup')){const name=typeof b.name==='string'?b.name.trim():'';if(!name||name.length>50)return err(res,400,'Name required (1–50 characters)');if(u)return err(res,409,'Email already registered');u={id:randomUUID(),email,name,role:'fan'};const inserted=await db.prepare('INSERT INTO users VALUES(?,?,?,?,?) ON CONFLICT(email) DO NOTHING').run(u.id,email,name,passwordHash(password),'fan');if(!inserted.changes)return err(res,409,'Email already registered');return send(res,201,{token:token(u),user:publicUser(u)});}if(!u||!checkPassword(password,u.hash))return err(res,401,'Invalid credentials');return send(res,200,{token:token(u),user:publicUser(u)});}
 if(m==='GET'&&path==='/api/matches')return send(res,200,{matches:[overview()]});
 if(path.startsWith('/api/matches/')){const [, , ,id,action]=path.split('/');if(id!=='demo')return err(res,404,'Match not found');
 if(m==='GET'&&!action)return send(res,200,overview());
@@ -229,26 +234,37 @@ if(m==='GET'&&action==='history'){
     values.push(v);
   }
   const where=conditions.length?' WHERE '+conditions.join(' AND '):'';
-  const rows=db.prepare('SELECT body,commentary FROM balls'+where+' ORDER BY seq DESC LIMIT 41').all(...values);
+  const rows=await db.prepare('SELECT body,commentary FROM balls'+where+' ORDER BY seq DESC LIMIT 41').all(...values);
   const balls=rows.slice(0,40).map(row=>{
     const {state,...event}=JSON.parse(row.body);
     return {...event,commentary:row.commentary||commentaryOptions(event)[0]};
   });
   return send(res,200,{balls,more:rows.length>40});
 }
-if(m==='GET'&&action==='balls'){const since=Number(url.searchParams.get('since')||0);if(!Number.isSafeInteger(since)||since<0)return err(res,400,'Invalid sequence');return send(res,200,{balls:rowsSince(since)});}
-if(m==='GET'&&action==='leaderboard')return send(res,200,{leaderboard:leaderboard()});
-if(m==='GET'&&action==='chat')return send(res,200,{messages:db.prepare('SELECT * FROM chat ORDER BY id DESC LIMIT 50').all().reverse()});
-if(m==='GET'&&action==='summaries')return send(res,200,{summaries:db.prepare('SELECT * FROM summaries WHERE cycle=? ORDER BY innings').all(state.cycle).map(x=>({...x,highlights:JSON.parse(x.body)}))});
-if(m==='POST'&&action==='predictions'){const u=auth(req,res);if(!u)return;const b=await body(req),{innings,over,bucket}=b;if(![1,2].includes(innings)||!Number.isInteger(over)||over<1||over>MAX_OVERS||!buckets.includes(bucket))return err(res,400,'Invalid innings, over or bucket');if(state.status!=='live'||innings<state.innings)return err(res,409,'Prediction locked');if(innings!==state.innings)return err(res,409,'Predict only the current innings');const s=state.scores[innings-1],current=Math.floor(s.legalBalls/6)+1;const firstDelivery=db.prepare('SELECT 1 FROM balls WHERE json_extract(body,\'$.cycle\')=? AND json_extract(body,\'$.innings\')=? AND json_extract(body,\'$.over\')=? LIMIT 1').get(state.cycle,innings,over);if(over<current||firstDelivery||over>current+1)return err(res,409,'Prediction locked or not the next over');try{db.prepare('INSERT INTO predictions VALUES(?,?,?,?,?,NULL)').run(u.id,state.cycle,innings,over,bucket);}catch(e){if(String(e.message).includes('UNIQUE'))return err(res,409,'One prediction per over');throw e;}return send(res,201,{prediction:{innings,over,bucket,cycle:state.cycle}});}
-if(m==='POST'&&action==='chat'){const u=auth(req,res);if(!u)return;const b=await body(req),text=typeof b.text==='string'?b.text.trim():'';if(!text||text.length>300)return err(res,400,'Message must be 1–300 characters');const now=Date.now(),times=(attempts.get(u.id)||[]).filter(t=>now-t<10000);if(times.length>=5)return err(res,429,'Maximum 5 messages per 10 seconds');times.push(now);attempts.set(u.id,times);if(!await moderate(text))return err(res,422,'Message blocked by moderation');const insert=db.prepare('INSERT INTO chat(user_id,name,text,created) VALUES(?,?,?,?)').run(u.id,u.name,text,Date.now());const message={id:Number(insert.lastInsertRowid),user_id:u.id,name:u.name,text,created:Date.now()};broadcast({type:'chat',message});return send(res,201,{message});}
+if(m==='GET'&&action==='balls'){const since=Number(url.searchParams.get('since')||0);if(!Number.isSafeInteger(since)||since<0)return err(res,400,'Invalid sequence');return send(res,200,{balls:await rowsSince(since)});}
+if(m==='GET'&&action==='leaderboard')return send(res,200,{leaderboard:await leaderboard()});
+if(m==='GET'&&action==='chat')return send(res,200,{messages:(await db.prepare('SELECT * FROM chat ORDER BY id DESC LIMIT 50').all()).reverse()});
+if(m==='GET'&&action==='summaries')return send(res,200,{summaries:(await db.prepare('SELECT * FROM summaries WHERE cycle=? ORDER BY innings').all(state.cycle)).map(x=>({...x,highlights:JSON.parse(x.body)}))});
+if(m==='POST'&&action==='predictions'){const u=await auth(req,res);if(!u)return;const b=await body(req),{innings,over,bucket}=b;return await db.serial(async()=>{if(![1,2].includes(innings)||!Number.isInteger(over)||over<1||over>MAX_OVERS||!buckets.includes(bucket))return err(res,400,'Invalid innings, over or bucket');if(state.status!=='live'||innings<state.innings)return err(res,409,'Prediction locked');if(innings!==state.innings)return err(res,409,'Predict only the current innings');const s=state.scores[innings-1],current=Math.floor(s.legalBalls/6)+1;const firstDelivery=await db.prepare('SELECT 1 FROM balls WHERE json_extract(body,\'$.cycle\')=? AND json_extract(body,\'$.innings\')=? AND json_extract(body,\'$.over\')=? LIMIT 1').get(state.cycle,innings,over);if(over<current||firstDelivery||over>current+1)return err(res,409,'Prediction locked or not the next over');try{await db.prepare('INSERT INTO predictions VALUES(?,?,?,?,?,NULL)').run(u.id,state.cycle,innings,over,bucket);}catch(e){if(e.code==='23505'||String(e.message).includes('UNIQUE'))return err(res,409,'One prediction per over');throw e;}return send(res,201,{prediction:{innings,over,bucket,cycle:state.cycle}});});}
+if(m==='POST'&&action==='chat'){const u=await auth(req,res);if(!u)return;const b=await body(req),text=typeof b.text==='string'?b.text.trim():'';if(!text||text.length>300)return err(res,400,'Message must be 1–300 characters');const now=Date.now(),times=(attempts.get(u.id)||[]).filter(t=>now-t<10000);if(times.length>=5)return err(res,429,'Maximum 5 messages per 10 seconds');times.push(now);attempts.set(u.id,times);if(!await moderate(text))return err(res,422,'Message blocked by moderation');const insert=await db.prepare('INSERT INTO chat(user_id,name,text,created) VALUES(?,?,?,?)').run(u.id,u.name,text,Date.now());const message={id:Number(insert.lastInsertRowid),user_id:u.id,name:u.name,text,created:Date.now()};broadcast({type:'chat',message});return send(res,201,{message});}
 if(m==='POST'&&action==='ask'){const b=await body(req),question=typeof b.question==='string'?b.question.trim():'';if(!question||question.length>400)return err(res,400,'Question required (up to 400 characters)');return send(res,200,{answer:await answer(question)});}
-if(m==='POST'&&action==='simulate'){if(!auth(req,res,true))return;const b=await body(req);let forced=null;if(b.runs!==undefined){if(![0,1,2,3,4,6].includes(b.runs)||typeof b.legal!=='boolean'||(b.wicket&&(!b.legal||b.runs!==0))||(!b.legal&&(b.runs!==1||!['wide','no-ball'].includes(b.extra))))return err(res,400,'Invalid forced delivery');forced=b;}return send(res,200,{ball:simulate(forced)});}
+if(m==='POST'&&action==='simulate'){if(!await auth(req,res,true))return;const b=await body(req);let forced=null;if(b.runs!==undefined){if(![0,1,2,3,4,6].includes(b.runs)||typeof b.legal!=='boolean'||(b.wicket&&(!b.legal||b.runs!==0))||(!b.legal&&(b.runs!==1||!['wide','no-ball'].includes(b.extra))))return err(res,400,'Invalid forced delivery');forced=b;}return send(res,200,{ball:await simulate(forced)});}
 return err(res,404,'Endpoint not found');}
 if(m==='GET'&&staticFiles[path]){const name=staticFiles[path],ext=name.slice(name.lastIndexOf('.'));res.writeHead(200,{'content-type':mime[ext]||'text/plain','cache-control':name==='sw.js'?'no-cache':'no-cache','x-content-type-options':'nosniff','content-security-policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; frame-ancestors 'none'"});return res.end(readFileSync(join(ROOT,'public-mobile',name)));}
 return err(res,404,'Not found');}catch(e){console.error(e);if(!res.headersSent)err(res,e.status||500,e.status?e.message:'Unexpected server error');else res.end();}});
 server.on('upgrade',(req,socket,head)=>{try{const url=new URL(req.url,'http://localhost'),since=Number(url.searchParams.get('since')||0),key=req.headers['sec-websocket-key'];if(url.pathname!=='/ws'||url.searchParams.get('matchId')!=='demo'||!key||req.headers['sec-websocket-version']!=='13'||!Number.isSafeInteger(since)||since<0){socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');return;}const accept=createHash('sha1').update(key+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n');socket.setNoDelay(true);socket.on('error',()=>sockets.delete(socket));socket.on('close',()=>sockets.delete(socket));readFrames(socket,head);void replay(socket,since,url.searchParams.get('report')==='1').catch(()=>socket.destroy());}catch{socket.destroy();}});
-const port=Number(process.env.PORT||3000);persist();server.listen(port,'0.0.0.0',()=>console.log('Krikbuzz Live listening on '+server.address().port+' | LLM '+(llmOn?'enabled':'data-only fallback')));
-if(process.env.DISABLE_SIMULATOR!=='1'){const timer=setInterval(()=>{try{simulate();}catch(e){console.error('Simulator:',e);}},2500);timer.unref();}
+const port=Number(process.env.PORT||3000);await db.prepare("INSERT INTO settings(key,value) VALUES('state',?) ON CONFLICT(key) DO NOTHING").run(JSON.stringify(state));console.log('Storage:',db.postgres?'PostgreSQL':'SQLite');server.listen(port,'0.0.0.0',()=>console.log('Krikbuzz Live listening on '+server.address().port+' | LLM '+(llmOn?'enabled':'data-only fallback')));
+if(process.env.DISABLE_SIMULATOR!=='1'){
+  // At most one automatic delivery may be waiting for the database.
+  let pending=false;
+  const timer=setInterval(async()=>{
+    if(pending)return;
+    pending=true;
+    try{await simulate();}
+    catch(e){console.error('Simulator:',e);}
+    finally{pending=false;}
+  },2500);
+  timer.unref();
+}
 const heartbeat=setInterval(()=>{for(const s of sockets)if(!s.destroyed)s.write(frame(Buffer.from('ping'),9));},25000);heartbeat.unref();
-process.on('SIGTERM',()=>{for(const s of sockets)s.destroy();server.close(()=>{db.close();process.exit(0);});});
+process.on('SIGTERM',()=>{for(const s of sockets)s.destroy();server.close(async()=>{await db.close();process.exit(0);});});
