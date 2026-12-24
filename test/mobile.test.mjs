@@ -133,7 +133,7 @@ test('mobile target answer follows the chase and clears on a new match',async()=
  state.cycle++;ui.syncAnswer();assert.match(answer,/New match/);
 });
 
-test('per-ball model requests, rate-limit pause and uninterrupted live scoring',async t=>{
+test('distinct delivery model requests, rate-limit pause and uninterrupted live scoring',async t=>{
   const {createServer}=await import('node:http');
   let calls=0;
   const provider=createServer(async(req,res)=>{
@@ -161,7 +161,7 @@ test('per-ball model requests, rate-limit pause and uninterrupted live scoring',
   const {w,received}=await openWS(app.ws,0);
   t.after(()=>w.close());
   const commentary=()=>received.filter(m=>m.type==='commentary');
-  for(const runs of [2,2,4,1]){
+  for(const runs of [2,3,4,1]){
     const n=commentary().length;
     await request(app.base,'/api/matches/demo/simulate',{legal:true,runs},token);
     await waitFor(()=>commentary().length>n);
@@ -294,4 +294,66 @@ test('after budget exhaustion cached wording uses the new batter and survives re
     }finally{w.close()}
   }
   assert.equal(calls,1);
+});
+
+test('shared minute budget prioritizes fans, reuses styles and survives restart',async t=>{
+  const {createServer}=await import('node:http');
+  const calls=[];
+  const provider=createServer(async(req,res)=>{
+    let data='';for await(const chunk of req)data+=chunk;
+    const prompt=JSON.parse(data).messages.at(-1).content;
+    const kind=prompt.startsWith('Classify')?'chat':prompt.includes('allowed')?'commentary':'ask';
+    calls.push(kind);
+    const content=kind==='chat'?'ALLOW':kind==='ask'?'score':JSON.parse(prompt.slice(prompt.indexOf('{'))).allowed[0];
+    res.end(JSON.stringify({choices:[{message:{content}}]}));
+  });
+  provider.listen(0,'127.0.0.1');await once(provider,'listening');
+  const dir=await mkdtemp(join(tmpdir(),'kb-minute-'));
+  const env={LLM_URL:'http://127.0.0.1:'+provider.address().port,LLM_API_KEY:'test',LLM_MODEL:'mock',COMMENTARY_DAILY_LIMIT:'12'};
+  let app=await start(dir,false,env);
+  t.after(async()=>{await stop(app.child);provider.close();await rm(dir,{recursive:true,force:true})});
+  const token=(await request(app.base,'/api/auth/login',{email:'admin@test.example',password:'long-test-secret-password'})).json.token;
+  const post=(path,body)=>request(app.base,'/api/matches/demo/'+path,body,token);
+  const {w,received}=await openWS(app.ws,0);
+  try{
+    const lines=()=>received.filter(e=>e.type==='commentary');
+    for(const runs of [1,1,2,3,4,6]){
+      const count=lines().length;
+      await post('simulate',{legal:true,runs},token);
+      await waitFor(()=>lines().length>count);
+    }
+    assert.deepEqual(lines().map(x=>x.source),['llm','llm-cache','llm','llm','llm','local-bigram']);
+    assert.match(lines()[1].commentary,/K. Patel/);
+    assert.equal((await post('chat',{text:'Great shot!'})).status,201);
+    for(let i=0;i<4;i++)assert.match((await post('ask',{question:'Score?'})).json.answer,/17\/0/);
+    assert.deepEqual(calls,['commentary','commentary','commentary','commentary','chat','ask','ask','ask']);
+  }finally{w.close()}
+  await stop(app.child);
+  app=await start(dir,false,env);
+  assert.match((await post('ask',{question:'Score?'})).json.answer,/17\/0/);
+  assert.equal(calls.length,8);
+});
+
+test('50 simultaneous recent replays after restart and older history transition to live',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'kb-replay-'));
+  let app=await start(dir);
+  const clients=[];
+  t.after(async()=>{for(const client of clients)client.w.close();await stop(app.child);await rm(dir,{recursive:true,force:true})});
+  const token=(await request(app.base,'/api/auth/login',{email:'admin@test.example',password:'long-test-secret-password'})).json.token;
+  const play=()=>request(app.base,'/api/matches/demo/simulate',{legal:true,runs:1},token);
+  for(let i=0;i<105;i++)assert.equal((await play()).status,200);
+  await stop(app.child);app=await start(dir);
+  const begin=performance.now();
+  await Promise.all(Array.from({length:50},async()=>{
+    const client=await openWS(app.ws,100);
+    clients.push(client);
+  }));
+  const seq=c=>c.received.filter(e=>e.type==='ball').map(e=>e.seq);
+  await waitFor(()=>clients.every(c=>seq(c).length>=5),5000);
+  t.diagnostic('50 clients caught up five balls in '+Math.round(performance.now()-begin)+' ms locally');
+  const older=await openWS(app.ws,0);
+  clients.push(older);
+  await play();
+  await waitFor(()=>clients.every(c=>seq(c).at(-1)===106),5000);
+  for(const c of clients)assert.deepEqual(seq(c),c===older?Array.from({length:106},(_,i)=>i+1):[101,102,103,104,105,106]);
 });

@@ -8,7 +8,7 @@ The server serializes writes through storage.mjs. PostgreSQL holds hosted data a
 
 ## Live updates and recovery
 
-A client subscribes to /ws?matchId=demo&since=N using the last sequence it has processed. The server reads rows after N in ascending batches of 100, waits for socket backpressure when necessary, and checks for newer rows before registering the socket for live events. The final check and registration occur without an asynchronous yield. The HTTP balls endpoint also supports since. New cycles keep sequence numbers increasing.
+A client subscribes to /ws?matchId=demo&since=N using the last sequence it has processed. The server holds the latest 64 committed ball frames in memory, loading them from storage on startup. It reuses these frames for short gaps. Older history comes from ordered database pages of up to 100 deliveries. Clients waiting for the same page share a pending read. Each socket waits independently for backpressure to clear. The server checks for newer rows before registering a socket for live events. The final check and registration occur without an asynchronous yield. The HTTP balls endpoint also supports since. New cycles keep sequence numbers increasing.
 
 The service worker caches static files. Local storage keeps a snapshot of the scorecard and recent feed. An offline screen can show stale information until connectivity returns.
 
@@ -20,9 +20,13 @@ Chat accepts five attempts per user per rolling ten seconds. This limiter is in 
 
 ## AI and factual accuracy
 
-A local model writes a line with every delivery. The server broadcasts the ball before requesting external commentary. Only an exact match to a supplied sentence is accepted. The settings table stores the approved sentence index by event type. Reusing that index renders a fresh sentence with the current batter and runs. A cached selection is not a fresh provider response.
+An approved wording index for the event type is reused before making a new provider request. When no style exists, a local model supplies the immediate line. The server broadcasts the ball before requesting external commentary. Only an exact match to a supplied sentence is accepted. The settings table stores the approved sentence index by event type. Reusing that index renders a fresh sentence with the current batter and runs. A cached selection is not a fresh provider response.
 
 The question API recognizes supported whole questions. It computes statistics from the match snapshot and stored deliveries. For questions sent to the model, the model may refuse but cannot substitute a different statistic or supply numeric text. Unrecognized wording gets a refusal. Some valid paraphrases may therefore be refused. Innings summaries use three calculated highlights with optional model ordering.
+
+## Request limits
+
+A single writer restores usage timestamps at startup and serializes reservations. The last 60 seconds can contain up to eight calls. Commentary and summaries stop requesting external calls after four total calls in that window. Questions and chat can still use the remaining slots. A rolling 24-hour cap of 90 calls also applies. Failed attempts count. Provider limits on tokens and usage by other clients are independent.
 
 ## Scaling and operations
 

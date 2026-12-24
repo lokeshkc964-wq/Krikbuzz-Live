@@ -59,16 +59,48 @@ const overview=(state=published())=>({id:'demo',name:'Bengaluru Blazers vs Mumba
 const sockets=new Set();
 function frame(payload,opcode=1){const p=Buffer.isBuffer(payload)?payload:Buffer.from(payload);let h;if(p.length<126){h=Buffer.from([0x80|opcode,p.length]);}else if(p.length<65536){h=Buffer.alloc(4);h[0]=0x80|opcode;h[1]=126;h.writeUInt16BE(p.length,2);}else{h=Buffer.alloc(10);h[0]=0x80|opcode;h[1]=127;h.writeBigUInt64BE(BigInt(p.length),2);}return Buffer.concat([h,p]);}
 async function waitDrain(socket){return new Promise(resolve=>{const done=()=>{socket.off('drain',done);socket.off('close',done);socket.off('error',done);resolve();};socket.once('drain',done);socket.once('close',done);socket.once('error',done);});}
+// One immutable wire frame per recent sequence, shared across reconnects.
+const recent=new Map(), pages=new Map();
+function remember(ball){
+  const wire=frame(JSON.stringify(ball));
+  recent.set(ball.seq,wire);
+  if(recent.size>64)recent.delete(recent.keys().next().value);
+  return wire;
+}
+function storedBall(row){
+  const ball=JSON.parse(row.body);
+  if(row.commentary)ball.commentary=row.commentary;
+  return ball;
+}
+const latest=await db.prepare('SELECT body,commentary FROM balls ORDER BY seq DESC LIMIT 64').all();
+for(const row of latest.reverse())remember(storedBall(row));
+function readPage(cursor){
+  if(!pages.has(cursor)){
+    const loading=db.prepare('SELECT body,commentary FROM balls WHERE seq>? ORDER BY seq LIMIT 100')
+      .all(cursor).then(rows=>rows.map(row=>{
+        const ball=storedBall(row);
+        return {seq:ball.seq,wire:frame(JSON.stringify(ball))};
+      })).finally(()=>pages.delete(cursor));
+    pages.set(cursor,loading);
+  }
+  return pages.get(cursor);
+}
 async function replay(socket,since,report){
   let cursor=since;
-  while(!socket.destroyed&&cursor<state.seq){
-    const rows=await db.prepare('SELECT body,commentary FROM balls WHERE seq>? ORDER BY seq LIMIT 100').all(cursor);
-    if(!rows.length)break;
-    for(const row of rows){
+  while(!socket.destroyed && cursor<state.seq){
+    const cached=recent.get(cursor+1);
+    if(cached){
+      cursor++;
+      if(!socket.write(cached))await waitDrain(socket);
+      continue;
+    }
+    const page=await readPage(cursor);
+    if(!page.length)throw Error('Missing replay history');
+    for(const item of page){
       if(socket.destroyed)return;
-      const b={...JSON.parse(row.body),...(row.commentary?{commentary:row.commentary}:{})};
-      cursor=b.seq;
-      if(!socket.write(frame(JSON.stringify(b))))await waitDrain(socket);
+      if(item.seq!==cursor+1)throw Error('Gap in replay history');
+      cursor=item.seq;
+      if(!socket.write(recent.get(cursor)??item.wire))await waitDrain(socket);
     }
   }
   // No await between checking the sequence and subscribing: no replay/live gap.
@@ -77,7 +109,7 @@ async function replay(socket,since,report){
     sockets.add(socket);
   }
 }
-function broadcast(obj){const f=frame(JSON.stringify(obj));for(const s of sockets){if(s.destroyed||s.writableLength>1024*1024){s.destroy();sockets.delete(s);}else s.write(f);}}
+function broadcast(obj){const f=obj.type==='ball'?remember(obj):frame(JSON.stringify(obj));for(const s of sockets){if(s.destroyed||s.writableLength>1024*1024){s.destroy();sockets.delete(s);}else s.write(f);}}
 function readFrames(socket,head){let buffer=Buffer.alloc(0);const consume=chunk=>{buffer=Buffer.concat([buffer,chunk]);if(buffer.length>131072){socket.destroy();return;}while(buffer.length>=2){const op=buffer[0]&15,masked=!!(buffer[1]&128);let n=buffer[1]&127,off=2;if(n===126){if(buffer.length<4)return;n=buffer.readUInt16BE(2);off=4;}else if(n===127){if(buffer.length<10)return;const big=buffer.readBigUInt64BE(2);if(big>65536n){socket.destroy();return;}n=Number(big);off=10;}if(!masked||n>65536){socket.destroy();return;}if(buffer.length<off+4+n)return;const mask=buffer.subarray(off,off+4),p=Buffer.from(buffer.subarray(off+4,off+4+n));for(let i=0;i<p.length;i++)p[i]^=mask[i%4];buffer=buffer.subarray(off+4+n);if(op===8){socket.end(frame(p,8));return;}if(op===9)socket.write(frame(p,10));}};socket.on('data',consume);if(head?.length)consume(head);}
 const bucketFor=r=>r<=5?'0-5':r<=10?'6-10':'11+';
 const buckets=['0-5','6-10','11+'];
@@ -97,21 +129,27 @@ async function pauseAI(ms) {
   await setSetting('ai-pause', String(pauseUntil));
   console.warn('AI paused until', new Date(pauseUntil).toISOString(), 'Fallback active.');
 }
+// Single writer. Load existing rolling usage so a redeploy cannot clear the budget.
+const usage={commentary:(await db.prepare('SELECT at FROM model_calls WHERE at>?').all(Date.now()-day)).map(r=>Number(r.at))};
+for(const kind of ['ask','chat','summary']){
+  usage[kind]=JSON.parse(await getSetting('ai-usage-'+kind)||'[]');
+}
 async function reserveAI(kind) {
-  const now = Date.now();
-  if (!llmOn || now < pauseUntil || aiQueue >= 8) return false;
+  const now=Date.now();
+  if(!llmOn || now<pauseUntil || aiQueue>=8)return false;
+  for(const k of Object.keys(usage))usage[k]=usage[k].filter(t=>now-t<day);
+  const all=Object.values(usage).flat();
+  const background=kind==='commentary'||kind==='summary';
+  const minute=all.filter(t=>now-t<60000).length;
+  // Keep headroom for other Groq traffic and reserve the last four slots for fans.
+  if(minute>=(background?4:8)||all.length>=90||usage[kind].length>=caps[kind])return false;
+  usage[kind].push(now);
   if(kind==='commentary'){
     await db.prepare('DELETE FROM model_calls WHERE at<=?').run(now-day);
-    const used=(await db.prepare('SELECT COUNT(*) AS n FROM model_calls').get()).n;
-    if(used>=daily)return false;
     await db.prepare('INSERT INTO model_calls VALUES(?)').run(now);
-    return true;
+  }else{
+    await setSetting('ai-usage-'+kind,JSON.stringify(usage[kind]));
   }
-  const key = 'ai-usage-' + kind;
-  const times = JSON.parse(await getSetting(key) || '[]').filter(t => now-t < day);
-  if (times.length >= caps[kind]) return false;
-  times.push(now);
-  await setSetting(key, JSON.stringify(times));
   return true;
 }
 async function llm(prompt,kind='ask') {
@@ -153,31 +191,57 @@ async function llm(prompt,kind='ask') {
 }
 function commentaryOptions(b){const player=b.batter; if(b.wicket)return [`WICKET! ${player} is out.`,`${player} departs — a wicket falls.`];if(!b.legal)return [`${b.extra==='wide'?'Wide':'No-ball'} — one extra, delivery does not count.`,`An extra for the batting side; no legal ball added.`];if(b.runs===6)return [`SIX! ${player} sends it over the boundary.`,`${player} adds six runs with a maximum.`];if(b.runs===4)return [`FOUR! ${player} finds the boundary.`,`${player} adds four runs.`];if(!b.runs)return [`Dot ball to ${player} — no run.`,`No score on this delivery.`];return [`${player} takes ${b.runs} run${b.runs===1?'':'s'}.`,`${b.runs} run${b.runs===1?'':'s'} added by ${player}.`];}
 
-async function addCommentary(b){
-  // The per-delivery local line is already committed, even if this process exits.
-  const allowed=commentaryOptions(b);
+// Cache the approved choice, never the batter's name or previous match facts.
+const styles=new Map(),pendingStyles=new Map();
+for(const row of await db.prepare("SELECT key,value FROM settings WHERE key LIKE 'style-v1-%'").all()){
+  if(['0','1'].includes(row.value))styles.set(row.key,Number(row.value));
+}
+async function chooseStyle(key,b,allowed){
   const facts={seq:b.seq,innings:b.innings,over:b.over,ball:b.ball,batter:b.batter,
     runs:b.runs,legal:b.legal,extra:b.extra,wicket:b.wicket};
-  const prompt='Produce one line of commentary only for this cricket delivery. '+
-    'Use exactly one of the supplied grounded sentences, verbatim. Return only the sentence. '+
+  const prompt='Choose exactly one supplied cricket sentence verbatim. Return only the sentence. '+
     JSON.stringify({facts,allowed});
   const result=await llm(prompt,'commentary');
-  // Only cache an approved wording index. Always render with the current batter.
-  const key='style-v1-'+(b.wicket?'wicket':!b.legal?b.extra:'runs-'+b.runs);
+  const index=allowed.indexOf(result);
+  if(index<0)return;
+  await setSetting(key,String(index));
+  styles.set(key,index);
+}
+function styleKey(b){
+  return 'style-v1-'+(b.wicket?'wicket':!b.legal?b.extra:'runs-'+b.runs);
+}
+function initialCommentary(b){
+  const index=styles.get(styleKey(b));
+  if(llmOn && daily>0 && index!==undefined){
+    b.source='llm-cache';
+    b.commentary=commentaryOptions(b)[index];
+  }else{
+    b.source='local-bigram';
+    b.commentary=localLine(b);
+  }
+}
+async function addCommentary(b){
+  if(b.source==='llm-cache'){
+    broadcast({type:'commentary',seq:b.seq,commentary:b.commentary,source:b.source});
+    return;
+  }
+  const allowed=commentaryOptions(b);
+  const key=styleKey(b);
   let line=b.commentary,source='local-bigram';
-  if(allowed.includes(result)){
-    line=result;
-    source='llm';
-    await setSetting(key,String(allowed.indexOf(result)));
-  }else if(llmOn && daily>0){
-    const index=await getSetting(key);
-    if(index==='0'||index==='1'){
-      line=allowed[Number(index)];
-      source='llm-cache';
+  if(llmOn && daily>0){
+    const fresh=!styles.has(key)&&!pendingStyles.has(key);
+    if(fresh){
+      pendingStyles.set(key,chooseStyle(key,b,allowed).finally(()=>pendingStyles.delete(key)));
+    }
+    if(pendingStyles.has(key))await pendingStyles.get(key);
+    if(styles.has(key)){
+      line=allowed[styles.get(key)];
+      source=fresh?'llm':'llm-cache';
     }
   }
   if(source!=='local-bigram'){
     await db.prepare("UPDATE balls SET commentary=?, body=json_set(body, '$.source', ?, '$.commentary', ?) WHERE seq=?").run(line,source,line,b.seq);
+    if(recent.has(b.seq))remember({...b,commentary:line,source});
   }
   broadcast({type:'commentary',seq:b.seq,commentary:line,source});
 }
@@ -189,7 +253,7 @@ s.deliveryCount++;s.runs+=runs;s.overRuns+=runs;const batter=s.batters[s.striker
 const overEnd=legal&&s.legalBalls%6===0;const inningsEnd=s.wickets===10||s.legalBalls>=MAX_OVERS*6||(innings===2&&s.runs>=state.target);
 if(overEnd||inningsEnd){await settle(state.cycle,innings,over,s.overRuns);settled=true;s.overRuns=0;if(!inningsEnd)[s.striker,s.nonStriker]=[s.nonStriker,s.striker];}
 if(inningsEnd){s.finished=true;ended={cycle:state.cycle,innings,score:structuredClone(s)};if(innings===1){state.target=s.runs+1;state.innings=2;}else{state.status='complete';const first=state.scores[0].runs;if(s.runs>first)state.result=teams[1].name+' win by '+(10-s.wickets)+' wickets';else if(s.runs===first)state.result='Match tied';else state.result=teams[0].name+' win by '+(first-s.runs)+' runs';}}
-state.seq++;b={type:'ball',matchId:'demo',seq:state.seq,cycle:state.cycle,innings,over,ball:ballNo,legal,runs,wicket,extra:v.extra||null,batter:player,timestamp:Date.now(),score:{runs:s.runs,wickets:s.wickets,overs:`${Math.floor(s.legalBalls/6)}.${s.legalBalls%6}`,legalBalls:s.legalBalls,runRate:s.legalBalls?+(s.runs*6/s.legalBalls).toFixed(2):0},state:overview(state)};b.commentary=localLine(b);b.source='local-bigram';
+state.seq++;b={type:'ball',matchId:'demo',seq:state.seq,cycle:state.cycle,innings,over,ball:ballNo,legal,runs,wicket,extra:v.extra||null,batter:player,timestamp:Date.now(),score:{runs:s.runs,wickets:s.wickets,overs:`${Math.floor(s.legalBalls/6)}.${s.legalBalls%6}`,legalBalls:s.legalBalls,runRate:s.legalBalls?+(s.runs*6/s.legalBalls).toFixed(2):0},state:overview(state)};initialCommentary(b);
 await db.prepare('INSERT INTO balls(seq,body,commentary) VALUES(?,?,?)').run(b.seq,JSON.stringify(b),b.commentary);await setSetting('state',JSON.stringify(state));await db.exec('COMMIT');publish(state);}catch(e){await db.exec('ROLLBACK');throw e;}
 broadcast(b);if(settled)broadcast({type:'leaderboard',leaderboard:await leaderboard()});void addCommentary(b).catch(e=>console.error('Commentary error',e.name));if(ended)void inningsSummary(ended.cycle,ended.innings,ended.score).catch(e=>console.error('Summary error',e.name));return b;});}
 function passwordHash(p,salt=randomBytes(16).toString('hex')){return salt+':'+scryptSync(p,salt,64).toString('hex');}
