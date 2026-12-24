@@ -62,3 +62,6 @@ button.over-column{height:140px;display:flex;flex-direction:column;align-items:c
   .recent .ball-chip{width:25px;height:25px}
   .stats small{font-size:10px}
 }
+
+[tabindex]:focus-visible{outline:3px solid #46b9ff;outline-offset:2px}
+html{scroll-padding-top:80px}

@@ -18,7 +18,31 @@ if(newTarget!==previousTarget)text('predict-status','');
 previousTarget=newTarget;
 text('predict-label',target?'Innings '+target.innings+' · Over '+target.over:'Predictions closed');document.querySelectorAll('[data-bucket]').forEach(b=>b.disabled=!target);if(!userInnings)$('innings-select').value=String(state.innings);renderScorecard();try{localStorage.setItem('kb-cache',JSON.stringify({state,feed:feed.slice(0,100),lastSeq}));}catch{}}
 function renderScorecard(){if(!state)return;const i=Number($('innings-select').value)-1;const s=state.scores[i];text('batting-team',state.teams[i].name);$('batters').replaceChildren(...s.batters.map((b,j)=>{const row=el('tr');const active=!s.finished&&(s.striker===j||s.nonStriker===j)&&state.innings===i+1;[state.players[i][j]+(active?' *':b.out?' (out)':''),b.runs,b.balls,b.fours,b.sixes,b.balls?(b.runs*100/b.balls).toFixed(1):'—'].forEach(x=>row.append(el('td','',x)));return row;}));}
-function renderFeed(){if(!feed.length)return;$('feed').replaceChildren(...feed.filter(x=>x.cycle===state.cycle).slice(0,40).map(deliveryRow));}
+// Keep unchanged rows in the accessibility tree during live updates.
+function renderFeed(){
+  const log=$('feed');
+  const balls=feed.filter(x=>x.cycle===state.cycle).slice(0,40);
+  if(!balls.length)return;
+  const bySeq=new Map(balls.map(x=>[String(x.seq),x]));
+  const kept=new Map();
+  for(const row of Array.from(log.children)){
+    const ball=bySeq.get(row.dataset.seq);
+    if(!ball){row.remove();continue;}
+    kept.set(ball.seq,row);
+    const line=row.querySelector('p');
+    if(ball.commentary && line.textContent!==ball.commentary)line.textContent=ball.commentary;
+  }
+  let next=null;
+  for(const ball of balls.reverse()){
+    let row=kept.get(ball.seq);
+    if(!row){
+      row=deliveryRow(ball);
+      row.dataset.seq=String(ball.seq);
+      log.insertBefore(row,next);
+    }
+    next=row;
+  }
+}
 function deliveryRow(b){const row=el('article','feed-row');const col=el('div');col.append(el('small','',`Seq ${b.seq} · Match ${b.cycle} · Innings ${b.innings} · Over ${b.over}, ball ${b.ball} · ${b.score.runs}/${b.score.wickets}`),el('p','',b.commentary||(b.wicket?'Wicket!':!b.legal?'Extra delivery':b.runs?b.batter+' adds '+b.runs+' run'+(b.runs!==1?'s':''):'Dot ball')+' — commentary updating…'));row.append(chip(b),col);return row;}
 function renderLeaderboard(xs){$('leaderboard').replaceChildren(...(xs.length?xs.map(x=>{const li=el('li');const name=el('div');name.append(el('span','rank','#'+x.rank),el('span','',x.name));li.append(name,el('span','points',x.points+' pts'));return li;}):[el('li','empty','No predictions scored yet.')]));}
 function renderChat(){if(!messages.length)return;$('chat').replaceChildren(...messages.slice(-50).map(m=>{const item=el('div','chat-message');item.append(el('strong','',m.name),el('time','',new Date(m.created).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})),el('p','',m.text));return item;}));$('chat').scrollTop=$('chat').scrollHeight;}
@@ -123,7 +147,18 @@ $('question').addEventListener('input',()=>{
 $('ask-form').onsubmit=e=>{e.preventDefault();ask($('question').value);};document.querySelectorAll('[data-question]').forEach(b=>b.onclick=()=>{$('question').value=b.dataset.question;ask(b.dataset.question);});
 const Speech=window.SpeechRecognition||window.webkitSpeechRecognition;if(Speech){$('voice').hidden=false;$('voice').onclick=()=>{const rec=new Speech();rec.lang='en-IN';rec.onresult=e=>{$('question').value=e.results[0][0].transcript;ask($('question').value);};rec.onerror=()=>notify('Voice input unavailable');try{rec.start();}catch{notify('Voice input unavailable');}};}
 $('innings-select').onchange=()=>{userInnings=true;renderScorecard();};
-document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x===t));$(t.dataset.target).scrollIntoView({behavior:'smooth'});});
+document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
+  document.querySelectorAll('.tab').forEach(x=>{
+    x.classList.toggle('active',x===t);
+    if(x===t)x.setAttribute('aria-current','location');
+    else x.removeAttribute('aria-current');
+  });
+  const section=$(t.dataset.target);
+  section.tabIndex=-1;
+  if(!section.hasAttribute('aria-label'))section.setAttribute('aria-label',t.textContent);
+  section.focus({preventScroll:true});
+  section.scrollIntoView({behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'});
+});
 $('theme').onclick=()=>{document.body.classList.toggle('light');localStorage.setItem('kb-theme',document.body.classList.contains('light')?'light':'dark');};
 if(localStorage.getItem('kb-theme')==='light')document.body.classList.add('light');
 if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
