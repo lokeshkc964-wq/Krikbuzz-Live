@@ -52,7 +52,7 @@ export async function openStorage(dir) {
         .replace(/json_extract\(body,'\$\.(cycle|innings|over)'\)/g,"((body::jsonb->>'$1')::integer)")
         .replace('AS userId','AS "userId"')
         .replace('INSERT OR REPLACE INTO summaries VALUES(?,?,?)','INSERT INTO summaries VALUES(?,?,?) ON CONFLICT(cycle,innings) DO UPDATE SET body=excluded.body')
-        .replace("json_set(body, '$.source', ?, '$.commentary', ?)","(body::jsonb || jsonb_build_object('source',?::text,'commentary',?::text))::text")
+        .replace("json_set(body, '$.source', ?)","(body::jsonb || jsonb_build_object('source',?::text))::text")
         .replace(/\?/g,()=>'$'+(++index));
       if(chat)sql+=' RETURNING id';
       const result=await client.query(sql,params);

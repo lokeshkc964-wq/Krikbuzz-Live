@@ -46,11 +46,44 @@ function trackDelivery(stats,delivery){
     if(legal)stats.standBalls++;
   }
 }
+// Version 1 stores the outcome and score, not a repeated full match snapshot.
+// Keep the indexed fields at the top level. Commentary has its own column.
+function packDelivery(b){
+  const score=b.score;
+  return JSON.stringify({cycle:b.cycle,innings:b.innings,over:b.over,source:b.source,
+    v1:[b.ball,b.runs,b.wicket?'wicket':b.legal?null:b.extra,b.batter,b.timestamp,
+        score.runs,score.wickets,score.legalBalls,b.state.serverTime-b.timestamp]});
+}
+function unpack(row){
+  const obj=JSON.parse(row.body);
+  if(!obj.v1){
+    if(row.commentary)obj.commentary=row.commentary;
+    return obj;
+  }
+  const {cycle,innings,over,source}=obj;
+  const [ball,runs,outcome,batter,timestamp,total,wickets,legalBalls]=obj.v1;
+  const wicket=outcome==='wicket',extra=wicket?null:outcome;
+  return {type:'ball',matchId:'demo',seq:row.seq,cycle,innings,over,ball,legal:!extra,
+    runs,wicket,extra,batter,timestamp,source,commentary:row.commentary,
+    score:{runs:total,wickets,legalBalls,overs:Math.floor(legalBalls/6)+'.'+legalBalls%6,
+      runRate:legalBalls?+(total*6/legalBalls).toFixed(2):0}};
+}
+// Only simulate() writes predictions, summaries and the published state.
+function applyDelivery(state,{innings,over,runs,legal,wicket}){
+  const s=state.scores[innings-1];
+  let completedRuns=null;
+trackDelivery(s.analysis,{over,legal,runs,wicket});
+s.deliveryCount++;s.runs+=runs;s.overRuns+=runs;const batter=s.batters[s.striker];if(legal){s.legalBalls++;batter.balls++;if(!wicket){batter.runs+=runs;if(runs===4)batter.fours++;if(runs===6)batter.sixes++;}}if(wicket){batter.out=true;s.wickets++;if(s.nextBatter<11)s.striker=s.nextBatter++;}else if(legal&&runs%2===1){[s.striker,s.nonStriker]=[s.nonStriker,s.striker];}
+const overEnd=legal&&s.legalBalls%6===0;const inningsEnd=s.wickets===10||s.legalBalls>=MAX_OVERS*6||(innings===2&&s.runs>=state.target);
+if(overEnd||inningsEnd){completedRuns=s.overRuns;s.overRuns=0;if(!inningsEnd)[s.striker,s.nonStriker]=[s.nonStriker,s.striker];}
+if(inningsEnd){s.finished=true;if(innings===1){state.target=s.runs+1;state.innings=2;}else{state.status='complete';const first=state.scores[0].runs;if(s.runs>first)state.result=teams[1].name+' win by '+(10-s.wickets)+' wickets';else if(s.runs===first)state.result='Match tied';else state.result=teams[0].name+' win by '+(first-s.runs)+' runs';}}
+  return {completedRuns,inningsEnd};
+}
 // Rebuild only the active fixture so old databases and restarts agree.
 for(const score of state.scores)score.analysis=emptyAnalysis();
 const currentRows=db.prepare("SELECT body FROM balls WHERE json_extract(body,'$.cycle')=? ORDER BY seq");
 for(const row of await currentRows.all(state.cycle)){
-  const ball=JSON.parse(row.body);
+  const ball=unpack(row);
   trackDelivery(state.scores[ball.innings-1].analysis,ball);
 }
 const publish=value=>{state=value;};
@@ -67,18 +100,33 @@ function remember(ball){
   if(recent.size>64)recent.delete(recent.keys().next().value);
   return wire;
 }
-function storedBall(row){
-  const ball=JSON.parse(row.body);
-  if(row.commentary)ball.commentary=row.commentary;
-  return ball;
+// Reconstruct a partial first match from its own prefix. Full legacy rows pass
+// through unchanged. Never re-run settlement or AI during historical reads.
+async function restoreRows(rows){
+  if(!rows.length)return [];
+  const first=JSON.parse(rows[0].body);
+  let snapshot=fresh(first.cycle,rows[0].seq-1);
+  const prefix=await db.prepare("SELECT body FROM balls WHERE json_extract(body,'$.cycle')=? AND seq<? ORDER BY seq")
+    .all(first.cycle,rows[0].seq);
+  for(const row of prefix)applyDelivery(snapshot,unpack(row));
+  return rows.map(row=>{
+    const ball=unpack(row);
+    if(snapshot.cycle!==ball.cycle)snapshot=fresh(ball.cycle,ball.seq-1);
+    applyDelivery(snapshot,ball);
+    snapshot.seq=ball.seq;
+    if(!ball.state){
+      ball.state=overview(snapshot);
+      ball.state.serverTime=ball.timestamp+JSON.parse(row.body).v1[8];
+    }
+    return ball;
+  });
 }
-const latest=await db.prepare('SELECT body,commentary FROM balls ORDER BY seq DESC LIMIT 64').all();
-for(const row of latest.reverse())remember(storedBall(row));
+const latest=await db.prepare('SELECT seq,body,commentary FROM balls ORDER BY seq DESC LIMIT 64').all();
+for(const ball of await restoreRows(latest.reverse()))remember(ball);
 function readPage(cursor){
   if(!pages.has(cursor)){
-    const loading=db.prepare('SELECT body,commentary FROM balls WHERE seq>? ORDER BY seq LIMIT 100')
-      .all(cursor).then(rows=>rows.map(row=>{
-        const ball=storedBall(row);
+    const loading=db.prepare('SELECT seq,body,commentary FROM balls WHERE seq>? ORDER BY seq LIMIT 100')
+      .all(cursor).then(restoreRows).then(rows=>rows.map(ball=>{
         return {seq:ball.seq,wire:frame(JSON.stringify(ball))};
       })).finally(()=>pages.delete(cursor));
     pages.set(cursor,loading);
@@ -240,7 +288,7 @@ async function addCommentary(b){
     }
   }
   if(source!=='local-bigram'){
-    await db.prepare("UPDATE balls SET commentary=?, body=json_set(body, '$.source', ?, '$.commentary', ?) WHERE seq=?").run(line,source,line,b.seq);
+    await db.prepare("UPDATE balls SET commentary=?, body=json_set(body, '$.source', ?) WHERE seq=?").run(line,source,b.seq);
     if(recent.has(b.seq))remember({...b,commentary:line,source});
   }
   broadcast({type:'commentary',seq:b.seq,commentary:line,source});
@@ -248,13 +296,14 @@ async function addCommentary(b){
 async function inningsSummary(cycle,innings,score){const batting=teams[innings-1];let top=score.batters.map((x,i)=>({...x,name:batting.players[i]})).sort((a,b)=>b.runs-a.runs)[0];const facts=[`${batting.name} scored ${score.runs}/${score.wickets} in ${Math.floor(score.legalBalls/6)}.${score.legalBalls%6} overs.`,`${top.name} led the batting with ${top.runs} runs.`,`Run rate: ${score.legalBalls?(score.runs*6/score.legalBalls).toFixed(2):'0.00'}.`];const order=sockets.size?await llm('Choose the order of these three grounded highlights: respond only 012, 021, 102, 120, 201 or 210. '+JSON.stringify(facts),'summary'):null;const highlights=/^(012|021|102|120|201|210)$/.test(order||'')?[...order].map(i=>facts[Number(i)]):facts;await db.prepare('INSERT OR REPLACE INTO summaries VALUES(?,?,?)').run(cycle,innings,JSON.stringify(highlights));broadcast({type:'summary',cycle,innings,highlights});}
 function chooseBall(){const r=Math.random();return r<.045?{runs:1,legal:false,extra:'wide'}:r<.065?{runs:1,legal:false,extra:'no-ball'}:r<.115?{runs:0,legal:true,wicket:true}:r<.36?{runs:0,legal:true}:r<.67?{runs:1,legal:true}:r<.78?{runs:2,legal:true}:r<.80?{runs:3,legal:true}:r<.93?{runs:4,legal:true}:{runs:6,legal:true};}
 function simulate(forced){return db.serial(async()=>{let state=structuredClone(published());let settled=false,ended=null,b;await db.exec('BEGIN IMMEDIATE');try{if(db.postgres){const row=await db.prepare("SELECT value FROM settings WHERE key='state' FOR UPDATE").get(); if(row)state=JSON.parse(row.value);}if(state.status==='complete')state=fresh(state.cycle+1,state.seq);const innings=state.innings,s=state.scores[innings-1],over=Math.floor(s.legalBalls/6)+1,ballNo=s.legalBalls%6+1,player=teams[innings-1].players[s.striker],v=forced||chooseBall();const runs=v.runs,legal=v.legal,wicket=!!v.wicket;
-trackDelivery(s.analysis,{over,legal,runs,wicket});
-s.deliveryCount++;s.runs+=runs;s.overRuns+=runs;const batter=s.batters[s.striker];if(legal){s.legalBalls++;batter.balls++;if(!wicket){batter.runs+=runs;if(runs===4)batter.fours++;if(runs===6)batter.sixes++;}}if(wicket){batter.out=true;s.wickets++;if(s.nextBatter<11)s.striker=s.nextBatter++;}else if(legal&&runs%2===1){[s.striker,s.nonStriker]=[s.nonStriker,s.striker];}
-const overEnd=legal&&s.legalBalls%6===0;const inningsEnd=s.wickets===10||s.legalBalls>=MAX_OVERS*6||(innings===2&&s.runs>=state.target);
-if(overEnd||inningsEnd){await settle(state.cycle,innings,over,s.overRuns);settled=true;s.overRuns=0;if(!inningsEnd)[s.striker,s.nonStriker]=[s.nonStriker,s.striker];}
-if(inningsEnd){s.finished=true;ended={cycle:state.cycle,innings,score:structuredClone(s)};if(innings===1){state.target=s.runs+1;state.innings=2;}else{state.status='complete';const first=state.scores[0].runs;if(s.runs>first)state.result=teams[1].name+' win by '+(10-s.wickets)+' wickets';else if(s.runs===first)state.result='Match tied';else state.result=teams[0].name+' win by '+(first-s.runs)+' runs';}}
+const result=applyDelivery(state,{innings,over,runs,legal,wicket});
+if(result.completedRuns!==null){
+  await settle(state.cycle,innings,over,result.completedRuns);
+  settled=true;
+}
+if(result.inningsEnd)ended={cycle:state.cycle,innings,score:structuredClone(s)};
 state.seq++;b={type:'ball',matchId:'demo',seq:state.seq,cycle:state.cycle,innings,over,ball:ballNo,legal,runs,wicket,extra:v.extra||null,batter:player,timestamp:Date.now(),score:{runs:s.runs,wickets:s.wickets,overs:`${Math.floor(s.legalBalls/6)}.${s.legalBalls%6}`,legalBalls:s.legalBalls,runRate:s.legalBalls?+(s.runs*6/s.legalBalls).toFixed(2):0},state:overview(state)};initialCommentary(b);
-await db.prepare('INSERT INTO balls(seq,body,commentary) VALUES(?,?,?)').run(b.seq,JSON.stringify(b),b.commentary);await setSetting('state',JSON.stringify(state));await db.exec('COMMIT');publish(state);}catch(e){await db.exec('ROLLBACK');throw e;}
+await db.prepare('INSERT INTO balls(seq,body,commentary) VALUES(?,?,?)').run(b.seq,packDelivery(b),b.commentary);await setSetting('state',JSON.stringify(state));await db.exec('COMMIT');publish(state);}catch(e){await db.exec('ROLLBACK');throw e;}
 broadcast(b);if(settled)broadcast({type:'leaderboard',leaderboard:await leaderboard()});void addCommentary(b).catch(e=>console.error('Commentary error',e.name));if(ended)void inningsSummary(ended.cycle,ended.innings,ended.score).catch(e=>console.error('Summary error',e.name));return b;});}
 function passwordHash(p,salt=randomBytes(16).toString('hex')){return salt+':'+scryptSync(p,salt,64).toString('hex');}
 function checkPassword(p,h){const [salt,hash]=h.split(':');return timingSafeEqual(Buffer.from(hash,'hex'),Buffer.from(passwordHash(p,salt).split(':')[1],'hex'));}
@@ -264,7 +313,23 @@ function token(u){const a=enc({alg:'HS256',typ:'JWT'})+'.'+enc({sub:u.id,exp:Mat
 async function userFrom(req){try{const x=req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];if(!x)return null;const [h,p,s]=x.split('.');const expected=signature(h+'.'+p);if(!s||s.length!==expected.length||!timingSafeEqual(Buffer.from(s),Buffer.from(expected)))return null;const c=JSON.parse(Buffer.from(p,'base64url'));if(c.exp<Date.now()/1000)return null;return await db.prepare('SELECT id,email,name,role FROM users WHERE id=?').get(c.sub)||null;}catch{return null;}}
 const publicUser=({id,email,name,role})=>({id,email,name,role});
 if(process.env.ADMIN_EMAIL&&process.env.ADMIN_PASSWORD){const email=process.env.ADMIN_EMAIL.toLowerCase();if(process.env.ADMIN_PASSWORD.length<12)throw Error('ADMIN_PASSWORD must be 12+ characters');await db.prepare(`INSERT INTO users VALUES(?,?,?,?,?) ON CONFLICT(email) DO UPDATE SET role='admin',hash=excluded.hash`).run(randomUUID(),email,'Match administrator',passwordHash(process.env.ADMIN_PASSWORD),'admin');}
-async function rowsSince(seq){return (await db.prepare('SELECT body,commentary FROM balls WHERE seq>? ORDER BY seq').all(seq)).map(x=>({...JSON.parse(x.body),...(x.commentary?{commentary:x.commentary}:{})}));}
+// Bound memory for long catch-up requests. Freeze the end before streaming.
+async function sendBalls(res,since){
+  const through=state.seq;
+  let cursor=since;
+  res.writeHead(200,{'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'});
+  res.write('{"balls":[');
+  while(!res.destroyed && cursor<through){
+    const rows=await db.prepare('SELECT seq,body,commentary FROM balls WHERE seq>? AND seq<=? ORDER BY seq LIMIT 128').all(cursor,through);
+    if(!rows.length)throw Error('Missing delivery history');
+    const balls=await restoreRows(rows);
+    if(res.destroyed)return;
+    const chunk=(cursor===since?'':',')+JSON.stringify(balls).slice(1,-1);
+    cursor=rows.at(-1).seq;
+    if(!res.write(chunk))await waitDrain(res);
+  }
+  if(!res.destroyed)res.end(']}');
+}
 function send(res,status,obj){res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'});res.end(JSON.stringify(obj));}
 const err=(res,status,error)=>send(res,status,{error});
 async function body(req){let s='';for await(const chunk of req){s+=chunk;if(s.length>16000)throw Object.assign(Error('Request too large'),{status:413});}try{return s?JSON.parse(s):{};}catch{throw Object.assign(Error('Invalid JSON'),{status:400});}}
@@ -284,7 +349,7 @@ async function moderate(text){
   const result=await llm('Classify the following fan chat message as ALLOW or BLOCK. Block abusive insults, threats, hateful harassment or sexual abuse. Message JSON: '+JSON.stringify(text)+'. Reply only ALLOW or BLOCK.','chat');
   return result==null || result.toUpperCase()==='ALLOW';
 }
-async function facts(state=published()){const s=state.scores[state.innings-1];const names=teams[state.innings-1].players;const all=state.scores.flatMap((x,i)=>x.batters.map((b,j)=>({...b,name:teams[i].players[j]}))).sort((a,b)=>b.runs-a.runs);const rate=s.legalBalls?(s.runs*6/s.legalBalls).toFixed(2):'0.00';return {score:`${teams[state.innings-1].name}: ${s.runs}/${s.wickets} in ${Math.floor(s.legalBalls/6)}.${s.legalBalls%6} overs.`,top:all[0].runs>0?`${all[0].name} is the top scorer with ${all[0].runs} runs.`:'No batter has scored yet.',rate:`Current run rate is ${rate} runs per over.`,wickets:`${s.wickets} ${s.wickets===1?"wicket has":"wickets have"} fallen in this innings.`,target:state.target?`The target is ${state.target} runs; ${Math.max(0,state.target-state.scores[1].runs)} more runs are needed.`:'The target will be known after the first innings.',overs:`${Math.floor(s.legalBalls/6)}.${s.legalBalls%6} overs have been bowled in the current innings.`,last:state.seq?await (async()=>{const row=await db.prepare('SELECT body FROM balls WHERE seq=?').get(state.seq);const b=JSON.parse(row.body);return commentaryOptions(b)[0];})():'No ball has been bowled yet.',result:state.result||'The match is still in progress.'};}
+async function facts(state=published()){const s=state.scores[state.innings-1];const names=teams[state.innings-1].players;const all=state.scores.flatMap((x,i)=>x.batters.map((b,j)=>({...b,name:teams[i].players[j]}))).sort((a,b)=>b.runs-a.runs);const rate=s.legalBalls?(s.runs*6/s.legalBalls).toFixed(2):'0.00';return {score:`${teams[state.innings-1].name}: ${s.runs}/${s.wickets} in ${Math.floor(s.legalBalls/6)}.${s.legalBalls%6} overs.`,top:all[0].runs>0?`${all[0].name} is the top scorer with ${all[0].runs} runs.`:'No batter has scored yet.',rate:`Current run rate is ${rate} runs per over.`,wickets:`${s.wickets} ${s.wickets===1?"wicket has":"wickets have"} fallen in this innings.`,target:state.target?`The target is ${state.target} runs; ${Math.max(0,state.target-state.scores[1].runs)} more runs are needed.`:'The target will be known after the first innings.',overs:`${Math.floor(s.legalBalls/6)}.${s.legalBalls%6} overs have been bowled in the current innings.`,last:state.seq?await (async()=>{const row=await db.prepare('SELECT body FROM balls WHERE seq=?').get(state.seq);const b=unpack(row);return commentaryOptions(b)[0];})():'No ball has been bowled yet.',result:state.result||'The match is still in progress.'};}
 function battingNow(){
   if(state.status==='complete')return 'The match is over. Nobody is batting.';
   const i=state.innings-1,team=teams[i],s=state.scores[i];
@@ -338,14 +403,14 @@ if(m==='GET'&&action==='history'){
     values.push(v);
   }
   const where=conditions.length?' WHERE '+conditions.join(' AND '):'';
-  const rows=await db.prepare('SELECT body,commentary FROM balls'+where+' ORDER BY seq DESC LIMIT 41').all(...values);
+  const rows=await db.prepare('SELECT seq,body,commentary FROM balls'+where+' ORDER BY seq DESC LIMIT 41').all(...values);
   const balls=rows.slice(0,40).map(row=>{
-    const {state,...event}=JSON.parse(row.body);
+    const {state,...event}=unpack(row);
     return {...event,commentary:row.commentary||commentaryOptions(event)[0]};
   });
   return send(res,200,{balls,more:rows.length>40});
 }
-if(m==='GET'&&action==='balls'){const since=Number(url.searchParams.get('since')||0);if(!Number.isSafeInteger(since)||since<0)return err(res,400,'Invalid sequence');return send(res,200,{balls:await rowsSince(since)});}
+if(m==='GET'&&action==='balls'){const since=Number(url.searchParams.get('since')||0);if(!Number.isSafeInteger(since)||since<0)return err(res,400,'Invalid sequence');return await sendBalls(res,since);}
 if(m==='GET'&&action==='leaderboard')return send(res,200,{leaderboard:await leaderboard()});
 if(m==='GET'&&action==='chat')return send(res,200,{messages:(await db.prepare('SELECT * FROM chat ORDER BY id DESC LIMIT 50').all()).reverse()});
 if(m==='GET'&&action==='summaries')return send(res,200,{summaries:(await db.prepare('SELECT * FROM summaries WHERE cycle=? ORDER BY innings').all(state.cycle)).map(x=>({...x,highlights:JSON.parse(x.body)}))});

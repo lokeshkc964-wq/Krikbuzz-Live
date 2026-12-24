@@ -6,6 +6,14 @@ The mobile browser loads HTML, CSS and JavaScript from the same Node.js service 
 
 The server serializes writes through storage.mjs. PostgreSQL holds hosted data and SQLite supports local development. A transaction records the delivery, new match state and completed-over points before publication. Every delivery increments seq, including wides and no-balls. Only legal deliveries advance overs. Run rate equals six times total runs divided by legal balls, with zero used before the first legal ball.
 
+## Compact delivery history
+
+The settings table holds the latest full state. Each new balls row retains seq as its primary key, commentary as a separate column and indexed cycle, innings and over in its JSON body. The body also stores the commentary source and a versioned v1 array containing ball number, runs, outcome, batter, timestamp, total, wickets, legal balls and server clock offset. Existing full records remain readable without rewriting or deleting them.
+
+To replay a partial match, the reader starts at the beginning of the first relevant cycle and applies earlier outcomes to a temporary scorecard. It uses the same scoring logic as the live simulator without awarding points, writing state or triggering AI. Replaying a new cycle resets that temporary scorecard. HTTP history after a sequence streams in pages of 128 records, with a fixed ending sequence for each request.
+
+Back up before rollout. Run a single writer. After compact rows are written, older releases cannot interpret them. Keep a compatible reader when rolling back unrelated features. Monitor the size of the table and indexes over time. Compression reduces growth and does not impose a storage ceiling.
+
 ## Live updates and recovery
 
 A client subscribes to /ws?matchId=demo&since=N using the last sequence it has processed. The server holds the latest 64 committed ball frames in memory, loading them from storage on startup. It reuses these frames for short gaps. Older history comes from ordered database pages of up to 100 deliveries. Clients waiting for the same page share a pending read. Each socket waits independently for backpressure to clear. The server checks for newer rows before registering a socket for live events. The final check and registration occur without an asynchronous yield. The HTTP balls endpoint also supports since. New cycles keep sequence numbers increasing.

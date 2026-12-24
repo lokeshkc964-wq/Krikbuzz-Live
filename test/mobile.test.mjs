@@ -357,3 +357,57 @@ test('50 simultaneous recent replays after restart and older history transition 
   await waitFor(()=>clients.every(c=>seq(c).at(-1)===106),5000);
   for(const c of clients)assert.deepEqual(seq(c),c===older?Array.from({length:106},(_,i)=>i+1):[101,102,103,104,105,106]);
 });
+
+test('mixed legacy and compact deliveries rebuild exact snapshots after restart',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'kb-packed-'));
+  let app=await start(dir);
+  t.after(async()=>{await stop(app.child);await rm(dir,{recursive:true,force:true})});
+  const token=(await request(app.base,'/api/auth/login',{email:'admin@test.example',password:'long-test-secret-password'})).json.token;
+  const base='/api/matches/demo/';
+  const all=[];
+  async function play(body){
+    const r=await request(app.base,base+'simulate',body,token);
+    assert.equal(r.status,200);
+    all.push(r.json.ball);
+  }
+  await play({runs:4,legal:true});
+  await play({runs:1,legal:false,extra:'wide'});
+  await stop(app.child);
+  // Turn only the first test row into the exact format produced by the older build.
+  if(process.env.TEST_DATABASE_URL){
+    const {Client}=await import('pg');
+    const c=new Client({connectionString:process.env.TEST_DATABASE_URL});
+    await c.connect();
+    try{
+      const schema='test_'+createHash('sha256').update(dir).digest('hex').slice(0,20);
+      const table=schema+'.balls';
+      assert.ok(JSON.parse((await c.query('SELECT body FROM '+table+' WHERE seq=2')).rows[0].body).v1);
+      await c.query('UPDATE '+table+' SET body=$1 WHERE seq=1',[JSON.stringify(all[0])]);
+    }finally{await c.end()}
+  }else{
+    const {DatabaseSync}=await import('node:sqlite');
+    const db=new DatabaseSync(join(dir,'match.sqlite'));
+    try{
+      assert.ok(JSON.parse(db.prepare('SELECT body FROM balls WHERE seq=2').get().body).v1);
+      db.prepare('UPDATE balls SET body=? WHERE seq=1').run(JSON.stringify(all[0]));
+    }finally{db.close()}
+  }
+  app=await start(dir);
+  await play({runs:1,legal:false,extra:'no-ball'});
+  for(let i=0;i<10;i++)await play({legal:true,runs:0,wicket:true});
+  await play({legal:true,runs:6});
+  await play({legal:true,runs:1});
+  for(let i=0;i<121;i++)await play({legal:true,runs:i%5});
+  await stop(app.child);app=await start(dir);
+  for(const since of [0,1,9,13,14,15,99,132,136]){
+    const r=await request(app.base,base+'balls?since='+since);
+    assert.deepEqual(r.json.balls,all.slice(since));
+  }
+  const {w,received}=await openWS(app.ws,0);
+  try{
+    await waitFor(()=>received.length>=all.length,5000);
+    assert.deepEqual(received,all);
+  }finally{w.close()}
+  const history=(await request(app.base,base+'history?cycle=1')).json.balls;
+  assert.deepEqual(history,all.slice(0,15).reverse().map(({state,...b})=>b));
+});
