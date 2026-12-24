@@ -3,21 +3,26 @@ A mobile-first, real-time cricket match centre for the India AI Open Full Stack 
 
 [Live match](https://krikbuzz-live-wrd0.onrender.com) · [Architecture](ARCHITECTURE.md)
 
+## Try the demo
+
+1. Open the [live match](https://krikbuzz-live-wrd0.onrender.com) in two windows. Compare the sequence number above the commentary in both windows. The free Render instance can take about a minute to wake after inactivity.
+2. Use **Analytics** to inspect a played over. In **Ask the match**, try “Who is the top scorer?” and then “What is the stadium attendance?” The second question should be refused because the simulation has no attendance data.
+3. Create a fan account to predict the next over and chat. After the over, check the leaderboard.
+4. To test recovery, take one window offline for several deliveries and reconnect. Use **Review recovered deliveries** to inspect the missed sequence numbers.
+
+Keyboard users can Tab to a section button and press Enter to move focus to that section. Escape closes the sign-in and delivery history dialogs. The feed preserves unchanged delivery rows when new balls arrive.
+
 ## Run locally
-Install Node.js 24 or newer. Install dependencies from the lockfile. PostgreSQL uses the pg driver.
+Use Node.js 24 or newer. From the repository root, run
 
 ```sh
 npm ci
 npm start
 ```
 
-Open http://localhost:3000. The start script runs `server-mobile.mjs` and automatically reads a local `.env` if present. Stop with Ctrl+C. For a configured admin / AI provider, copy `.env.example` to `.env`, edit it locally, and run:
+Open [localhost:3000](http://localhost:3000). The default setup uses local SQLite and works without an AI key. To configure an admin or external AI, stop the server, copy `.env.example` to `.env`, fill in the relevant variables and restart with `npm start`. The start script loads `.env` when present.
 
-```sh
-npm start
-```
-
-Local development uses SQLite in DATA_DIR by default. For hosted operation set DATABASE_URL to your PostgreSQL URI, REQUIRE_POSTGRES=1 and DATABASE_CA to the provider certificate if required. Configure these on the host. Check for "Storage: PostgreSQL" in startup logs. Keep the same database and signing secret across deployments. Never run two simulators against one database.
+For hosted operation set DATABASE_URL to your PostgreSQL URI, REQUIRE_POSTGRES=1 and DATABASE_CA to the provider certificate if required. Configure these on the host. Check for "Storage: PostgreSQL" in startup logs. Keep the same database and signing secret across deployments. Never run two simulators against one database.
 
 Never commit your .env file or database. Admin accounts can only be provisioned through environment variables. Use a unique admin password of at least 12 characters.
 
@@ -56,22 +61,37 @@ WebSocket events besides ball: commentary (with seq and source), leaderboard, ch
 ## Real LLM setup
 Provide a provider's **chat-completions endpoint** in LLM_URL, an allowed model in LLM_MODEL and private key in LLM_API_KEY. These are server-only. The app sends a standard chat-completions request with Authorization: Bearer and messages.
 - Without working credentials, deterministic match-data fallback keeps scoring and chat usable. The fallback is not claimed as an LLM.
-- Commentary selects an exact grounded sentence; Q&A selects an exact answer key. Numeric facts are calculated on the server, so generated prose cannot fabricate scores.
+- Commentary selects an exact grounded sentence; Q&A uses server rules to choose a stored fact. For selected questions the model can veto an answer by returning REFUSE. Numeric facts are calculated on the server, so generated prose cannot fabricate scores.
 - A 5-second timeout and an eight-request concurrency cap prevent external AI calls from blocking ball broadcasts.
 - Use an endpoint supporting max_completion_tokens and low reasoning effort. The previously tested configuration used Groq with openai/gpt-oss-20b. Keep credentials server-side. When enabled, chat messages for moderation and match questions may be sent to that provider.
 - One server shares a rolling budget of eight external requests per minute and 90 per day. Background tasks can only start while fewer than four calls have occurred in the last minute. This leaves room for questions and chat. Other applications and provider token limits can still trigger throttling.
 - Each rolling day the local database allows up to 12 commentary requests, 6 highlights requests, 36 questions and 36 moderation requests. Provider limits may differ. A 429 pauses calls for at least 15 minutes. During fallback, moderation relies on a limited local word filter.
-- Repeated delivery types use the stored style with current data (llm-cache). For an unseen type, local-bigram commentary is sent immediately and the model can select a factual line (llm) within budget. Set COMMENTARY_DAILY_LIMIT=0 to disable both external and cached commentary. Summaries use model ordering of three calculated facts when available. Some common questions use direct answers, including live run rate and chase figures in the browser.
+- Repeated delivery types use the stored style with current data (llm-cache). For an unseen type, local-bigram commentary is sent immediately and the model can select a factual line (llm) within budget. Set COMMENTARY_DAILY_LIMIT=0 to disable both external and cached commentary. At innings end, the server calculates three highlights. When a fan is connected, the model can reorder them within budget. Otherwise the server uses the default order. Some common questions use direct answers, including live run rate and chase figures in the browser.
 - **Live check** — With credentials configured, use Speak your question in a supported browser on localhost or HTTPS. Allow microphone access and ask “How many wickets have fallen?” Compare the answer to the scoreboard at that delivery. Look for `AI response received ask` in the terminal to confirm a provider response. A correct answer alone can come from fallback. If access is denied or speech is unsupported, use typed input. The startup label only indicates configuration.
 
 ## Verification
 ```sh
 npm test
 ```
-The consolidated suite runs against this release in temporary databases. The AI cache and 429 checks use a local mock provider. The voice check simulates a recognition result and an error. Neither requires a key or microphone. The contract suite verifies health, signup/login, role protection, scoring with wides, exact/adjacent prediction scores, locking, duplicate prevention, chat abuse/rate limits, grounded answers, reconnect ordering, storage restart, innings transitions, and the automatic simulator. It also verifies quota sharing across restarts and checks recent and older replay paths. It opens 50 real WebSocket clients and asserts delivery to all within one second. This is a local test, not a public deployment benchmark.
+The consolidated suite runs against this release in temporary databases. The AI cache and 429 checks use a local mock provider. The voice check simulates a recognition result and an error. Neither requires a key or microphone. The contract suite verifies health, signup/login, role protection, scoring with wides, exact/adjacent prediction scores, locking, duplicate prevention, chat abuse/rate limits, grounded answers, reconnect ordering, storage restart, innings transitions, and the automatic simulator. It also verifies quota sharing across restarts and checks recent and older replay paths. It opens 50 real WebSocket clients and asserts delivery to all within one second. The suite also checks replay across old and compact delivery records after a restart.
+
+### Test the deployed service
+
+Run the [read-only live check](check-live.mjs) against your own deployment.
+
+```sh
+node check-live.mjs https://krikbuzz-live-wrd0.onrender.com
+```
+
+It measures six deliveries across 50 WebSocket clients, checks the order of all 300 messages, then reconnects one client to verify replay before live updates resume. The timing range accounts for clock uncertainty. A single run measures one network route and time window.
+
+On 24 December 2026, the public demo at commit `3537a82` delivered all 300 messages in order. The estimated worst delay was 688–945 ms. The reconnecting client replayed three balls and resumed live updates.
 
 ## Deploy
-Use an always-on Node 24 host with HTTP and WebSocket upgrades, HTTPS/WSS, a persistent writable volume at DATA_DIR, and environment-variable secrets. The Dockerfile is also provided:
+
+The demo runs on Render with Supabase PostgreSQL. Set the health check path to `/api/health`. It checks HTTP responsiveness. To check scoring, confirm that `seq` advances across two requests to `/api/matches` several seconds apart. Free hosting can sleep, which pauses the simulator.
+
+Use one Node.js instance with HTTPS and WebSocket upgrades. For continuous simulation choose always-on hosting. Use PostgreSQL for persistence or mount a persistent volume at DATA_DIR when running SQLite. The Docker example mounts a volume for SQLite.
 
 ```sh
 docker build -t krikbuzz-live .
@@ -80,26 +100,15 @@ docker run --env-file .env -e DATA_DIR=/app/data -e PORT=3000 -p 3000:3000 -v kr
 
 Keep exactly one simulator and application instance. Provision disk for the retained delivery history and monitor storage growth. Avoid a host which sleeps or clears local data. Test the public URL and /api/health, then run a network-side 50-client check. Keep the project running until the contest's required retention date.
 
-## Release checklist
-- Configure a working live LLM API key and verify all AI features against the deployed host.
-- Verify keyboard accessibility, mobile layout and install/offline behavior in actual browsers.
-- Confirm the evaluator's exact response shape where the problem statement did not specify envelopes.
-- Run a live-link 50-client latency/replay test. Set up monitored always-on deployment.
-- Verify the public repository, docs and live URL before submission. Keep the service available through 31 January.
-- Multi-instance Redis fan-out and true background Web Push are not implemented in this version. The optional wicket alert only works while a page is connected; offline scorecard caching and browser-supported voice input are included but require device testing.
+## Scope and limitations
+
+- The server stores new deliveries in a compact format and reconstructs earlier scorecards during replay. See [storage and replay details](ARCHITECTURE.md). Back up the database before changing storage formats.
+- The simulator runs on one instance. Scaling to multiple instances would require a shared event stream and one authoritative simulator.
+- A previously loaded scorecard is available offline. Voice input needs browser support and microphone permission. Wicket alerts require permission and a connected page in the background. Closing the page stops these alerts.
+- The commentary source field identifies local generation, a cached model choice or a fresh model choice. An external request is not made for every ball.
 
 ## Three-line project description
 
 Krikbuzz Live streams a simulated T20 match to multiple fans and replays missed deliveries after reconnects.  
 Fans explore interactive over charts, ask questions by voice or text, chat and predict the next over.  
 Node.js and PostgreSQL store match history. Next I would scale WebSocket delivery with Redis and test reconnect spikes.
-
-## Interview walkthrough
-1. Demonstrate live score changes in two windows.
-2. Disconnect one window and show sequence-based catch-up.
-3. Explain why legal-ball counting is separate from delivery sequence.
-4. Demonstrate duplicate prediction rejection and over settlement.
-5. Show fan/admin role enforcement and blocked abusive chat.
-6. Ask the match for a top scorer and an unsupported question.
-7. Explain how AI is decoupled from the live feed.
-8. Run the test suite and describe the difference between local and hosted performance.
