@@ -244,3 +244,54 @@ test('durability across application restarts including user, chat, delivery and 
  assert.equal((await hit('leaderboard')).json.leaderboard[0].points,10);
  assert.equal((await hit('chat',{text:'Still here'},token)).status,201);
 });
+
+test('fallback rejects unrelated statistics and blocks directed insults',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'kb-fallback-'));
+  const app=await start(dir);
+  t.after(async()=>{await stop(app.child);await rm(dir,{recursive:true,force:true})});
+  const call=(path,body,token)=>request(app.base,'/api/matches/demo/'+path,body,token);
+  const token=(await request(app.base,'/api/auth/login',{email:'admin@test.example',password:'long-test-secret-password'})).json.token;
+  await call('simulate',{runs:4,legal:true},token);
+  for(const question of ['Who was the top scorer in the 2011 World Cup?','How many wickets will fall next over?','What was the run rate yesterday?','Who will win?','What is the required run rate?']){
+    assert.match((await call('ask',{question})).json.answer,/cannot answer/);
+  }
+  for(const [question,pattern] of [['Who is the top scorer?',/A. Rao.*4 runs/],['Current score?',/4\/0/],['Run rate?',/24\.00/],['How many wickets have fallen?',/0 wickets/],['Last ball?',/FOUR/]]){
+    assert.match((await call('ask',{question})).json.answer,pattern);
+  }
+  for(const text of ['you worthless clown','you are a loser','i.d.i.o.t','You are tr@sh']){
+    assert.equal((await call('chat',{text},token)).status,422);
+  }
+  assert.equal((await call('chat',{text:'Great catch!'},token)).status,201);
+  assert.deepEqual((await request(app.base,'/api/matches/demo/chat')).json.messages.map(m=>m.text),['Great catch!']);
+});
+
+test('after budget exhaustion cached wording uses the new batter and survives restart',async t=>{
+  const {createServer}=await import('node:http');
+  let calls=0;
+  const provider=createServer(async(req,res)=>{
+    let data='';for await(const chunk of req)data+=chunk;
+    const prompt=JSON.parse(data).messages.at(-1).content;
+    calls++;
+    const content=JSON.parse(prompt.slice(prompt.indexOf('{'))).allowed[0];
+    res.end(JSON.stringify({choices:[{message:{content}}]}));
+  });
+  provider.listen(0,'127.0.0.1');await once(provider,'listening');
+  const dir=await mkdtemp(join(tmpdir(),'kb-style-'));
+  const env={LLM_URL:'http://127.0.0.1:'+provider.address().port,LLM_API_KEY:'local-test',LLM_MODEL:'mock',COMMENTARY_DAILY_LIMIT:'1'};
+  let app=await start(dir,false,env);
+  t.after(async()=>{await stop(app.child);provider.close();await rm(dir,{recursive:true,force:true})});
+  for(const [seq,source,player] of [[1,'llm','A. Rao'],[2,'llm-cache','K. Patel']]){
+    if(seq===2){await stop(app.child);app=await start(dir,false,env)}
+    const token=(await request(app.base,'/api/auth/login',{email:'admin@test.example',password:'long-test-secret-password'})).json.token;
+    const {w,received}=await openWS(app.ws,seq-1);
+    try{
+      await request(app.base,'/api/matches/demo/simulate',{legal:true,runs:1},token);
+      await waitFor(()=>received.some(x=>x.type==='commentary'));
+      const event=received.find(x=>x.type==='commentary');
+      assert.equal(event.source,source);
+      assert.equal(event.commentary,player+' takes 1 run.');
+      assert.equal(received.filter(x=>x.type==='ball')[0].seq,seq);
+    }finally{w.close()}
+  }
+  assert.equal(calls,1);
+});

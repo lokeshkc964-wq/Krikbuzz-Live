@@ -155,17 +155,28 @@ function commentaryOptions(b){const player=b.batter; if(b.wicket)return [`WICKET
 
 async function addCommentary(b){
   // The per-delivery local line is already committed, even if this process exits.
-  const allowed=[...new Set([b.commentary,...commentaryOptions(b)])];
+  const allowed=commentaryOptions(b);
   const facts={seq:b.seq,innings:b.innings,over:b.over,ball:b.ball,batter:b.batter,
     runs:b.runs,legal:b.legal,extra:b.extra,wicket:b.wicket};
   const prompt='Produce one line of commentary only for this cricket delivery. '+
     'Use exactly one of the supplied grounded sentences, verbatim. Return only the sentence. '+
     JSON.stringify({facts,allowed});
   const result=await llm(prompt,'commentary');
-  const accepted=allowed.includes(result);
-  const line=accepted?result:b.commentary;
-  const source=accepted?'llm':'local-bigram';
-  if(accepted){
+  // Only cache an approved wording index. Always render with the current batter.
+  const key='style-v1-'+(b.wicket?'wicket':!b.legal?b.extra:'runs-'+b.runs);
+  let line=b.commentary,source='local-bigram';
+  if(allowed.includes(result)){
+    line=result;
+    source='llm';
+    await setSetting(key,String(allowed.indexOf(result)));
+  }else if(llmOn && daily>0){
+    const index=await getSetting(key);
+    if(index==='0'||index==='1'){
+      line=allowed[Number(index)];
+      source='llm-cache';
+    }
+  }
+  if(source!=='local-bigram'){
     await db.prepare("UPDATE balls SET commentary=?, body=json_set(body, '$.source', ?, '$.commentary', ?) WHERE seq=?").run(line,source,line,b.seq);
   }
   broadcast({type:'commentary',seq:b.seq,commentary:line,source});
@@ -196,8 +207,20 @@ async function body(req){let s='';for await(const chunk of req){s+=chunk;if(s.le
 const auth=async (req,res,admin=false)=>{const u=await userFrom(req);if(!u){err(res,401,'Sign in required');return null;}if(admin&&u.role!=='admin'){err(res,403,'Admin only');return null;}return u;};
 const abuse=/\b(fuck(?:ing|er)?|bitch|idiot|moron|asshole|bastard|kill yourself|kill (?:you|them)|hate you|stupid|slut|cunt|chutiya|madarchod|behenchod)\b/i;
 const attempts=new Map();
-async function moderate(text){if(abuse.test(text.replace(/[!@#$%^&*]/g,'')))return false;const result=await llm('Classify the following fan chat message as ALLOW or BLOCK. Block abusive insults, threats, hateful harassment or sexual abuse. Message JSON: '+JSON.stringify(text)+'. Reply only ALLOW or BLOCK.','chat');return result!=='BLOCK';}
-async function facts(state=published()){const s=state.scores[state.innings-1];const names=teams[state.innings-1].players;const all=state.scores.flatMap((x,i)=>x.batters.map((b,j)=>({...b,name:teams[i].players[j]}))).sort((a,b)=>b.runs-a.runs);const rate=s.legalBalls?(s.runs*6/s.legalBalls).toFixed(2):'0.00';return {score:`${teams[state.innings-1].name}: ${s.runs}/${s.wickets} in ${Math.floor(s.legalBalls/6)}.${s.legalBalls%6} overs.`,top:all[0].runs>0?`${all[0].name} is the top scorer with ${all[0].runs} runs.`:'No batter has scored yet.',rate:`Current run rate is ${rate} runs per over.`,wickets:`${s.wickets} wickets have fallen in this innings.`,target:state.target?`The target is ${state.target} runs; ${Math.max(0,state.target-state.scores[1].runs)} more runs are needed.`:'The target will be known after the first innings.',overs:`${Math.floor(s.legalBalls/6)}.${s.legalBalls%6} overs have been bowled in the current innings.`,last:state.seq?await (async()=>{const row=await db.prepare('SELECT body FROM balls WHERE seq=?').get(state.seq);const b=JSON.parse(row.body);return commentaryOptions(b)[0];})():'No ball has been bowled yet.',result:state.result||'The match is still in progress.'};}
+function locallyAbusive(text){
+  const clean=text.normalize('NFKC').toLowerCase().replace(/\p{Cf}/gu,'')
+    .replace(/[@43015$]/g,c=>({'@':'a',4:'a',3:'e',0:'o',1:'i',5:'s','$':'s'})[c]);
+  const words=clean.replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+  const attack=/\b(?:worthless|moronic|pathetic|useless|dumb|stupid) (?:clown|loser|trash|garbage|fool|scum|person|player)\b|\b(?:you|u|ur|youre|you re)(?: are| r)?(?: a| an)? (?:worthless|pathetic|trash|garbage|loser|clown|scum|useless|dumb|fool)\b|\b(?:go die|kill yourself|i will hurt you)\b/;
+  return abuse.test(text)||abuse.test(words)||abuse.test(clean.replace(/[^\p{L}\p{N}\s]/gu,''))||
+    abuse.test(words.replace(/\b(?:[a-z] ){2,}[a-z]\b/g,x=>x.replaceAll(' ','')))||attack.test(words);
+}
+async function moderate(text){
+  if(locallyAbusive(text))return false;
+  const result=await llm('Classify the following fan chat message as ALLOW or BLOCK. Block abusive insults, threats, hateful harassment or sexual abuse. Message JSON: '+JSON.stringify(text)+'. Reply only ALLOW or BLOCK.','chat');
+  return result==null || result.toUpperCase()==='ALLOW';
+}
+async function facts(state=published()){const s=state.scores[state.innings-1];const names=teams[state.innings-1].players;const all=state.scores.flatMap((x,i)=>x.batters.map((b,j)=>({...b,name:teams[i].players[j]}))).sort((a,b)=>b.runs-a.runs);const rate=s.legalBalls?(s.runs*6/s.legalBalls).toFixed(2):'0.00';return {score:`${teams[state.innings-1].name}: ${s.runs}/${s.wickets} in ${Math.floor(s.legalBalls/6)}.${s.legalBalls%6} overs.`,top:all[0].runs>0?`${all[0].name} is the top scorer with ${all[0].runs} runs.`:'No batter has scored yet.',rate:`Current run rate is ${rate} runs per over.`,wickets:`${s.wickets} ${s.wickets===1?"wicket has":"wickets have"} fallen in this innings.`,target:state.target?`The target is ${state.target} runs; ${Math.max(0,state.target-state.scores[1].runs)} more runs are needed.`:'The target will be known after the first innings.',overs:`${Math.floor(s.legalBalls/6)}.${s.legalBalls%6} overs have been bowled in the current innings.`,last:state.seq?await (async()=>{const row=await db.prepare('SELECT body FROM balls WHERE seq=?').get(state.seq);const b=JSON.parse(row.body);return commentaryOptions(b)[0];})():'No ball has been bowled yet.',result:state.result||'The match is still in progress.'};}
 function battingNow(){
   if(state.status==='complete')return 'The match is over. Nobody is batting.';
   const i=state.innings-1,team=teams[i],s=state.scores[i];
@@ -212,8 +235,25 @@ async function answer(question){
   if(/^(?:who(?: is| are|'s)|which (?:team is|players are|batters are)) (?:currently |now )?(?:batting|at the crease|on strike|the current batters|the current batsmen)(?: currently| right now| now)?$/.test(clean))return f.batting;
   if(/^(?:who(?: is|'s) (?:the )?|who (?:has )?scored (?:the )?)?(?:top runner|top scorer|highest run scorer|highest scorer|leading run scorer|most runs)(?: in (?:the|this) match)?$/.test(clean))return f.top;
   if(/^(?:how many )?(?:more )?runs (?:are |do (?:we|they) )?(?:required|needed|need)(?: to win)?$/.test(clean))return f.target;
-  let k=/top scorer|highest scor|most runs|leading batter/.test(q)?'top':/run rate/.test(q)?'rate':/target|runs needed|runs to win|chase/.test(q)?'target':/wicket/.test(q)?'wickets':/last ball|last delivery/.test(q)?'last':/overs?|balls bowled/.test(q)?'overs':/winner|who won|result/.test(q)?'result':/^(?:what(?: is|'s) (?:the )?)?(?:current |live |match |team )?score[? .]*$|^how many runs (?:have been scored|so far)[? .]*$/.test(q.trim())?'score':null;
-const keys=Object.keys(f);const selected=await llm('Choose one exact key from '+keys.join(', ')+' or REFUSE when the question cannot be answered from these facts. Do not answer directly. Facts: '+JSON.stringify(f)+' Question: '+JSON.stringify(question));if(selected==='REFUSE')return 'I cannot answer that from the stored match data.';if(keys.includes(selected))k=selected;return k?f[k]:'I cannot answer that from the stored match data.';}
+  const refuse='I cannot answer that from the stored match data.';
+  const topic=clean.replace(/^(?:what is|what's|show me|tell me|give me) (?:the )?/,'')
+    .replace(/^(?:current|live|match) /,'').replace(/ (?:right now|now|so far)$/,'');
+  const rules={
+    score:/^(?:score|team score|how many runs(?: have been scored)?)$/,
+    rate:/^run[ -]?rate$/,
+    target:/^(?:target|runs needed|runs to win|how many runs to win|target to win)$/,
+    wickets:/^(?:wickets|how many wickets(?: (?:have fallen|fell|are down))?(?: in (?:this|the current) innings)?)$/,
+    overs:/^(?:overs|how many overs(?: (?:have been bowled|bowled|played|are done))?)$/,
+    last:/^(?:last (?:ball|delivery)|what happened (?:on )?(?:the )?last (?:ball|delivery))$/,
+    result:/^(?:winner|result|who won(?: the match)?)$/,
+    top:/^(?:leading batter|who is leading the scoring|who has the most runs|highest scorer)$/
+  };
+  const key=Object.keys(rules).find(k=>rules[k].test(topic));
+  if(!key)return refuse;
+  const selected=await llm('Choose one exact key from '+Object.keys(f).join(', ')+' or REFUSE. Facts: '+JSON.stringify(f)+' Question: '+JSON.stringify(question));
+  if(selected==='REFUSE')return refuse;
+  return f[key];
+}
 const mime={'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json','.svg':'image/svg+xml'};
 const staticFiles={'/':'index.html','/index.html':'index.html','/style.css':'style.css','/app.js':'app.js','/sw.js':'sw.js','/manifest.json':'manifest.json','/icon.svg':'icon.svg'};
 const server=http.createServer(async(req,res)=>{try{const url=new URL(req.url,'http://localhost'),path=url.pathname,m=req.method;
