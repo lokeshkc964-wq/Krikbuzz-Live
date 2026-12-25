@@ -155,6 +155,19 @@ With Node 24+, run `npm ci` and `npm test` for standalone coverage. With the loc
 
 For a manual setup set REDIS_URL and the same unique REDIS_CHANNEL on both instances. Run `node server-mobile.mjs` on the primary and `node redis-hub.mjs` on the secondary with PRIMARY_URL pointing directly at the primary and a separate PORT. The secondary needs no database, VAPID or AI secrets. Use a private broker, TLS for external connections and a trusted primary. Route WebSocket upgrades to healthy instances. The secondary forwards app and API requests to the primary. Leave REDIS_URL unset on a standalone deployment.
 
+### Production verification - 25 December 2026
+
+- Primary deployment: https://krikbuzz-live-wrd0.onrender.com
+- Secondary Redis gateway: https://krikbuzz-hub.onrender.com
+- Core automated tests: 21/21 passed.
+- Redis integration test and GitHub Actions: passed.
+- Production WebSocket checks: 5, 10, 25 and 50 concurrent clients passed with zero reported errors.
+- Both deployed services passed health checks.
+- Cross-instance verification: both servers received eight deliveries with identical sequence numbers and zero errors during a 20-second test.
+- The secondary gateway was temporarily suspended after verification to conserve free hosting hours.
+- Primary server health was verified again after suspension.
+- Large-scale capacity and uninterrupted availability are not guaranteed by these tests.
+
 ## Scope and limitations
 
 - The server stores new deliveries in a compact format and reconstructs earlier scorecards during replay. See [storage and replay details](ARCHITECTURE.md). Back up the database before changing storage formats.
