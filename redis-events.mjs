@@ -1,4 +1,4 @@
-import {createClient} from 'redis';
+﻿import {createClient} from 'redis';
 
 export const channel=process.env.REDIS_CHANNEL || 'krikbuzz:demo:v1';
 export function connection(){
@@ -17,8 +17,9 @@ export function publisher(sequence){
       .catch(()=>console.warn('Redis event skipped'));
   }
   const pulse=()=>publish({type:'pulse',seq:sequence()});
-  client.on('ready',pulse);
+  client.on('ready',()=>{console.log('Redis publisher connected successfully');pulse();});
   setInterval(pulse,2000).unref();
   void client.connect().catch(()=>console.warn('Redis publisher offline'));
   return publish;
 }
+
