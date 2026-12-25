@@ -12,6 +12,43 @@ A mobile-first, real-time cricket match centre for the India AI Open Full Stack 
 
 Keyboard users can Tab to a section button and press Enter to move focus to that section. Escape closes the sign-in and delivery history dialogs. The feed preserves unchanged delivery rows when new balls arrive.
 
+## Test logins
+
+**Guest.** Open the live link in a private window. Scores, commentary, the leaderboard and Ask the match are available without an account.
+
+**Fan.** Choose **Sign in → New fan? Create account**. Enter a name (1–50 characters), a unique test email and a new password (8–128 characters). For example, replace the digits in `fan-482901@example.com` with your own random suffix. Registration signs you in. Sign out and sign back in with the same email and password to verify login. Try a prediction in **Fan zone**. Use a fictional display name because other fans can see it.
+
+**Admin (local test only).** In a fresh local checkout, leave `DATABASE_URL` blank, use local SQLite and set `ADMIN_EMAIL` to `admin@example.com` and `ADMIN_PASSWORD` to a unique random password of at least 12 characters in an untracked `.env`. Restart with `npm start`. The server provisions the admin on startup. Use a dedicated address because this can promote an existing user with the same email.
+
+To verify roles locally, send the email and password as JSON to `POST /api/auth/login`. Use the returned token in `Authorization: Bearer <token>` on `POST /api/matches/demo/simulate` with body `{}`. An admin can advance the local match. A fan receives HTTP 403. Keep passwords and tokens private.
+
+## Feature status
+
+| Brief | Current behavior | How to check |
+| --- | --- | --- |
+| M1 · Accounts | Fans register and sign in. The server checks roles. | Follow the test logins above. |
+| M2 · Live feed | Each delivery has a sequence number. Extras and legal balls are tracked separately. | Compare a wide with the overs counter. The simulator targets 2.5 seconds per delivery while the host is awake. |
+| M3 · Realtime | WebSockets replay missed balls before switching to live updates. | Run the [50-client check](#test-the-deployed-service). Latency depends on the host and network. |
+| M4 · Predictions | One pick per fan per over. The first delivery locks the over. | Verify the points on the live leaderboard after the over ends. |
+| M5 · Chat | Five attempts per fan per ten seconds. Blocked messages return HTTP 422. | Local tests cover rate limits and abuse. If the model is unavailable, only the local filter runs. |
+| M6 · AI | Each ball gets a factual line. Model choices can be reused. Unsupported questions are refused. | Inspect the delivery source and try the two demo questions above. |
+| M7 · Usability | Mobile layout, keyboard focus, named dialogs and status messages. | Test Tab, Enter and Escape. Browser accessibility checks do not establish compatibility with every screen reader. |
+| G1 · Redis | Planned. The deployed hub runs on one instance. | Do not run multiple writers against the same database. |
+| G2 · Highlights | Three computed facts per completed innings. Optional AI ordering requires a connected fan and available quota. | Check **Innings highlights** after an innings ends. |
+| Bonus · Wickets | Partial. Alerts require a connected page in the background. | Allow notifications, switch tabs and wait for a wicket. Closed-page push is pending. |
+| Bonus · Offline | The PWA retains the last saved scorecard. | Load online, wait for a score, then go offline and reload. |
+| Bonus · Voice | Speech input uses browser recognition when supported. | Allow microphone access and use **Speak your question**. Typed input remains available. |
+
+## AI usage log
+
+| Where AI helped | What was checked |
+| --- | --- |
+| ChatGPT and Codex assisted with implementation, debugging, tests and documentation for replay, storage, quota handling and accessibility. | The 17-test suite passed locally. Browser checks covered keyboard navigation and a hosted test measured 50 clients. The results below describe a sample. |
+| Groq with `openai/gpt-oss-20b` selected commentary wording. | The server accepts only an exact candidate. It reuses the choice with the current batter and ball facts. Live history showed both fresh and cached choices. |
+| Model calls support question refusal, chat moderation and ordering innings highlights. | Match data supplies all numbers. Tests cover unsupported questions and blocked chat. A correct answer or three highlights alone cannot confirm a provider call. Check server logs for that request. |
+
+Scoring, role checks, prediction points and replay order are calculated by application code. If the provider is rate limited, live scoring continues.
+
 ## Run locally
 Use Node.js 24 or newer. From the repository root, run
 

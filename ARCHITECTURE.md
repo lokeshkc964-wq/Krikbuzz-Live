@@ -1,5 +1,86 @@
 # Krikbuzz Live architecture
 
+## System diagram
+
+```mermaid
+flowchart TD
+    Fan["Mobile or desktop browser"] -->|HTTP requests| API["Node.js API"]
+    Fan -->|Last sequence on reconnect| Hub["WebSocket hub"]
+    Timer["Demo simulator"] --> Writer["Score and settle predictions"]
+    API -->|Admin simulation| Writer
+    API -->|Accounts, chat and predictions| DB[("PostgreSQL or local SQLite")]
+    Writer -->|Commit delivery and state| DB
+    Writer -->|After commit| Hub
+    DB -->|Replay missing deliveries| Hub
+    Hub -->|Replay then live events| Fan
+    Writer -->|Background task| AI["Commentary and highlights"]
+    AI -->|Approved text| DB
+    AI -->|Commentary updates and summaries| Hub
+    AI -->|Within quota| Model["External language model"]
+    API -->|Moderation and selected questions| Model
+```
+
+The simulator, API, writer and hub share one process. The browser never receives database credentials or the model key. A delivery can reach fans before the model responds.
+
+## Data model
+
+```mermaid
+erDiagram
+    users ||--o{ predictions : makes
+    users ||--o{ chat : sends
+    users {
+        text id PK
+        text email UK
+        text name
+        text hash
+        text role
+    }
+    predictions {
+        text user_id PK, FK
+        int cycle PK
+        int innings PK
+        int over PK
+        text bucket
+        int points
+    }
+    chat {
+        int id PK
+        text user_id FK
+        text name
+        text text
+        bigint created
+    }
+    balls {
+        int seq PK
+        text body
+        text commentary
+    }
+    summaries {
+        int cycle PK
+        int innings PK
+        text body
+    }
+    settings {
+        text key PK
+        text value
+    }
+    model_calls {
+        bigint at
+    }
+```
+
+The diagram shows the two enforced foreign keys. The remaining links use match identifiers in code. A cycle is one game in the looping demo. The delivery JSON contains the cycle, innings and over. These identify the predictions to settle. A summary covers one cycle and innings. Chat belongs to the single demo stream and is retained across cycles.
+
+The four prediction key fields together prevent duplicate picks. Points remain null until settlement. The leaderboard aggregates these points per fan for the current cycle. The settings table holds the latest match state, saved wording choices and other runtime settings. The model_calls table records commentary request times in milliseconds for the rolling budget.
+
+## Design trade-offs
+
+| Decision | Benefit | Cost |
+| --- | --- | --- |
+| Single writer and in-process hub | One order for scoring and replay | A restart interrupts sockets. Scaling requires coordination across instances. |
+| Compact deliveries and a recent in-memory buffer | Less storage and faster short reconnects | Older replay can require rebuilding state from earlier deliveries. |
+| Constrained AI choices and local fallback | Scores stay factual and independent of model latency | Wording can repeat. Local moderation can miss unfamiliar abuse. |
+
 ## One match, one authoritative writer
 
 The mobile browser loads HTML, CSS and JavaScript from the same Node.js service that handles HTTP and WebSockets. The match ID is demo. A cycle identifies one game within the repeating simulation. A single process schedules a delivery every 2.5 seconds. A pending flag prevents overlapping timer ticks. A sleeping host or slow database can delay the next ball.
