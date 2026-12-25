@@ -33,7 +33,7 @@ To verify roles locally, send the email and password as JSON to `POST /api/auth/
 | M5 · Chat | Five attempts per fan per ten seconds. Blocked messages return HTTP 422. | Local tests cover rate limits and abuse. If the model is unavailable, only the local filter runs. |
 | M6 · AI | Each ball gets a factual line. Model choices can be reused. Unsupported questions are refused. | Inspect the delivery source and try the two demo questions above. |
 | M7 · Usability | Mobile layout, keyboard focus, named dialogs and status messages. | Test Tab, Enter and Escape. Browser accessibility checks do not establish compatibility with every screen reader. |
-| G1 · Redis | Two instances tested locally. Hosted demo uses one instance. | See the Redis demo below. |
+| G1 · Redis | Two-instance delivery verified in GitHub Actions. Live Redis publisher connected successfully on Render. | See the Redis demo below. |
 | G2 · Highlights | Three computed facts per completed innings. Optional AI ordering requires a connected fan and available quota. | Check **Innings highlights** after an innings ends. |
 | Bonus · Wickets | Web Push with VAPID when configured. Otherwise alerts require a connected background tab. | Follow the device test below. Closed-tab delivery observed on Windows with Chrome. |
 | Bonus · Offline | The PWA retains the last saved scorecard. | Load online, wait for a score, then go offline and reload. |
@@ -43,7 +43,7 @@ To verify roles locally, send the email and password as JSON to `POST /api/auth/
 
 | Where AI helped | What was checked |
 | --- | --- |
-| ChatGPT and Codex assisted with implementation, debugging, tests and documentation for replay, storage, quota handling and accessibility. | The 17-test suite passed locally. Browser checks covered keyboard navigation and a hosted test measured 50 clients. The results below describe a sample. |
+| ChatGPT and Codex assisted with implementation, debugging, tests and documentation for replay, storage, quota handling and accessibility. | All 22 automated tests passed in GitHub Actions (21 application tests and 1 Redis integration test). Browser checks covered keyboard navigation and a hosted test measured 50 clients. The results below describe a sample. |
 | Groq with `openai/gpt-oss-20b` selected commentary wording. | The server accepts only an exact candidate. It reuses the choice with the current batter and ball facts. Live history showed both fresh and cached choices. |
 | Model calls support question refusal, chat moderation and ordering innings highlights. | Match data supplies all numbers. Tests cover unsupported questions and blocked chat. A correct answer or three highlights alone cannot confirm a provider call. Check server logs for that request. |
 
@@ -103,7 +103,7 @@ Use HTTPS or localhost. Install dependencies including `web-push` 4. Set a match
 2. Confirm **Push alerts on**. Close the site tab, keep the browser running and wait for a wicket while the simulator is active. Click the notification to return to the match.
 3. Click **Push alerts on** to opt out. This is a device preference. Signing out alone does not switch it off. On shared devices, disable alerts before leaving.
 
-Browser or OS policies can delay or suppress delivery. **Tab alerts on** indicates the connected-page fallback. Automated tests simulate notification delivery. A live device test is still needed.
+Browser or OS policies can delay or suppress delivery. **Tab alerts on** indicates the connected-page fallback. Automated tests simulate notification delivery. Live wicket push delivery was observed on Windows with Chrome.
 
 ## Real LLM setup
 Provide a provider's **chat-completions endpoint** in LLM_URL, an allowed model in LLM_MODEL and private key in LLM_API_KEY. These are server-only. The app sends a standard chat-completions request with Authorization: Bearer and messages.
@@ -166,4 +166,5 @@ For a manual setup set REDIS_URL and the same unique REDIS_CHANNEL on both insta
 
 Krikbuzz Live streams a simulated T20 match to multiple fans and replays missed deliveries after reconnects.  
 Fans explore interactive over charts, ask questions by voice or text, chat and predict the next over.  
-Node.js and PostgreSQL store match history. Next I would test Redis failover and larger reconnect bursts.
+Node.js and PostgreSQL store match history. Redis Pub/Sub supports cross-instance delivery, ordered replay and publisher loss detection.
+
