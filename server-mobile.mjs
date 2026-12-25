@@ -394,8 +394,8 @@ const alerts=await makeAlerts(db).catch(()=>{
   return null;
 });
 console.log('Wicket push',alerts?'enabled':'disabled');
-const mime={'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json','.svg':'image/svg+xml'};
-const staticFiles={'/':'index.html','/index.html':'index.html','/style.css':'style.css','/app.js':'app.js','/sw.js':'sw.js','/manifest.json':'manifest.json','/icon.svg':'icon.svg'};
+const mime={'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json','.svg':'image/svg+xml','.png':'image/png'};
+const staticFiles={'/':'index.html','/index.html':'index.html','/style.css':'style.css','/app.js':'app.js','/sw.js':'sw.js','/manifest.json':'manifest.json','/icon.svg':'icon.svg','/icon-192.png':'icon-192.png','/icon-512.png':'icon-512.png'};
 const server=http.createServer(async(req,res)=>{try{const url=new URL(req.url,'http://localhost'),path=url.pathname,m=req.method;
 if(m==='GET'&&path==='/api/push/config')return send(res,200,{publicKey:alerts?.publicKey||null});
 if(m==='POST'&&(path==='/api/push/subscribe'||path==='/api/push/unsubscribe')){
