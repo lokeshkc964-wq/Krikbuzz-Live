@@ -33,9 +33,9 @@ To verify roles locally, send the email and password as JSON to `POST /api/auth/
 | M5 · Chat | Five attempts per fan per ten seconds. Blocked messages return HTTP 422. | Local tests cover rate limits and abuse. If the model is unavailable, only the local filter runs. |
 | M6 · AI | Each ball gets a factual line. Model choices can be reused. Unsupported questions are refused. | Inspect the delivery source and try the two demo questions above. |
 | M7 · Usability | Mobile layout, keyboard focus, named dialogs and status messages. | Test Tab, Enter and Escape. Browser accessibility checks do not establish compatibility with every screen reader. |
-| G1 · Redis | Planned. The deployed hub runs on one instance. | Do not run multiple writers against the same database. |
+| G1 · Redis | Two instances tested locally. Hosted demo uses one instance. | See the Redis demo below. |
 | G2 · Highlights | Three computed facts per completed innings. Optional AI ordering requires a connected fan and available quota. | Check **Innings highlights** after an innings ends. |
-| Bonus · Wickets | Web Push with VAPID when configured. Otherwise alerts require a connected background tab. | Follow the device test below. Verify closed-tab delivery on your browser. |
+| Bonus · Wickets | Web Push with VAPID when configured. Otherwise alerts require a connected background tab. | Follow the device test below. Closed-tab delivery observed on Windows with Chrome. |
 | Bonus · Offline | The PWA retains the last saved scorecard. | Load online, wait for a score, then go offline and reload. |
 | Bonus · Voice | Speech input uses browser recognition when supported. | Allow microphone access and use **Speak your question**. Typed input remains available. |
 
@@ -145,12 +145,20 @@ docker build -t krikbuzz-live .
 docker run --env-file .env -e DATA_DIR=/app/data -e PORT=3000 -p 3000:3000 -v krikbuzz-data:/app/data krikbuzz-live
 ```
 
-Keep exactly one simulator and application instance. Provision disk for the retained delivery history and monitor storage growth. Avoid a host which sleeps or clears local data. Test the public URL and /api/health, then run a network-side 50-client check. Keep the project running until the contest's required retention date.
+Keep exactly one primary simulator. Provision disk for the retained delivery history and monitor storage growth. Avoid a host which sleeps or clears local data. Test the public URL and /api/health, then run a network-side 50-client check. Keep the project running until the contest's required retention date.
+
+## Two-instance Redis demo (G1)
+
+Run `docker compose -f compose.redis.yaml up --build` with Docker Compose. This local setup uses an isolated SQLite volume, local commentary and no production credentials. Open http://localhost:3000 and http://localhost:3001 and compare the live sequence. Allow a few seconds for the first heartbeat. Stop with `docker compose -f compose.redis.yaml down`.
+
+With Node 24+, run `npm ci` and `npm test` for standalone coverage. With the local broker running, run `npm run test:redis` separately. It starts two temporary servers with a unique channel and disposable database, checks 25 sockets per instance, chat, replay and loss of the primary. It accepts TEST_REDIS_URL on 127.0.0.1 only and defaults to redis://127.0.0.1:6379.
+
+For a manual setup set REDIS_URL and the same unique REDIS_CHANNEL on both instances. Run `node server-mobile.mjs` on the primary and `node redis-hub.mjs` on the secondary with PRIMARY_URL pointing directly at the primary and a separate PORT. The secondary needs no database, VAPID or AI secrets. Use a private broker, TLS for external connections and a trusted primary. Route WebSocket upgrades to healthy instances. The secondary forwards app and API requests to the primary. Leave REDIS_URL unset on a standalone deployment.
 
 ## Scope and limitations
 
 - The server stores new deliveries in a compact format and reconstructs earlier scorecards during replay. See [storage and replay details](ARCHITECTURE.md). Back up the database before changing storage formats.
-- The simulator runs on one instance. Scaling to multiple instances would require a shared event stream and one authoritative simulator.
+- The simulator runs on one instance. Optional Redis gateways scale WebSocket delivery. The primary remains a single point of failure.
 - A previously loaded scorecard is available offline. Voice input needs browser support and microphone permission. Web Push requires permission, a supported browser and an awake match simulator. The tab-only fallback stops when you close the page.
 - The commentary source field identifies local generation, a cached model choice or a fresh model choice. An external request is not made for every ball.
 
@@ -158,4 +166,4 @@ Keep exactly one simulator and application instance. Provision disk for the reta
 
 Krikbuzz Live streams a simulated T20 match to multiple fans and replays missed deliveries after reconnects.  
 Fans explore interactive over charts, ask questions by voice or text, chat and predict the next over.  
-Node.js and PostgreSQL store match history. Next I would scale WebSocket delivery with Redis and test reconnect spikes.
+Node.js and PostgreSQL store match history. Next I would test Redis failover and larger reconnect bursts.

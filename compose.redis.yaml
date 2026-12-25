@@ -1,0 +1,21 @@
+services:
+  broker:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:6379:6379"]
+  primary:
+    build: .
+    environment:
+      REDIS_URL: redis://broker:6379
+    depends_on: [broker]
+    ports: ["127.0.0.1:3000:3000"]
+    volumes: ["match:/app/data"]
+  hub:
+    build: .
+    command: ["node", "redis-hub.mjs"]
+    environment:
+      REDIS_URL: redis://broker:6379
+      PRIMARY_URL: http://primary:3000
+    depends_on: [primary, broker]
+    ports: ["127.0.0.1:3001:3000"]
+volumes:
+  match:

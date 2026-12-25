@@ -158,7 +158,10 @@ async function replay(socket,since,report){
     sockets.add(socket);
   }
 }
-function broadcast(obj){const f=obj.type==='ball'?remember(obj):frame(JSON.stringify(obj));for(const s of sockets){if(s.destroyed||s.writableLength>1024*1024){s.destroy();sockets.delete(s);}else s.write(f);}}
+const relay=process.env.REDIS_URL
+  ? (await import('./redis-events.mjs')).publisher(()=>state.seq)
+  : null;
+function broadcast(obj){const f=obj.type==='ball'?remember(obj):frame(JSON.stringify(obj));for(const s of sockets){if(s.destroyed||s.writableLength>1024*1024){s.destroy();sockets.delete(s);}else s.write(f);}relay?.(obj);}
 function readFrames(socket,head){let buffer=Buffer.alloc(0);const consume=chunk=>{buffer=Buffer.concat([buffer,chunk]);if(buffer.length>131072){socket.destroy();return;}while(buffer.length>=2){const op=buffer[0]&15,masked=!!(buffer[1]&128);let n=buffer[1]&127,off=2;if(n===126){if(buffer.length<4)return;n=buffer.readUInt16BE(2);off=4;}else if(n===127){if(buffer.length<10)return;const big=buffer.readBigUInt64BE(2);if(big>65536n){socket.destroy();return;}n=Number(big);off=10;}if(!masked||n>65536){socket.destroy();return;}if(buffer.length<off+4+n)return;const mask=buffer.subarray(off,off+4),p=Buffer.from(buffer.subarray(off+4,off+4+n));for(let i=0;i<p.length;i++)p[i]^=mask[i%4];buffer=buffer.subarray(off+4+n);if(op===8){socket.end(frame(p,8));return;}if(op===9)socket.write(frame(p,10));}};socket.on('data',consume);if(head?.length)consume(head);}
 const bucketFor=r=>r<=5?'0-5':r<=10?'6-10':'11+';
 const buckets=['0-5','6-10','11+'];
@@ -427,6 +430,13 @@ if(m==='GET'&&action==='history'){
     return {...event,commentary:row.commentary||commentaryOptions(event)[0]};
   });
   return send(res,200,{balls,more:rows.length>40});
+}
+// Bounded pages for the relay. The public /balls contract still returns all missed balls.
+if(m==='GET'&&action==='replay-page'){
+  const since=Number(url.searchParams.get('since')||0),through=state.seq;
+  if(!Number.isSafeInteger(since)||since<0||since>through)return err(res,400,'Invalid sequence');
+  const rows=since===through?[]:await db.prepare('SELECT seq,body,commentary FROM balls WHERE seq>? AND seq<=? ORDER BY seq LIMIT 64').all(since,through);
+  return send(res,200,{through,balls:rows.length?await restoreRows(rows):[]});
 }
 if(m==='GET'&&action==='balls'){const since=Number(url.searchParams.get('since')||0);if(!Number.isSafeInteger(since)||since<0)return err(res,400,'Invalid sequence');return await sendBalls(res,since);}
 if(m==='GET'&&action==='leaderboard')return send(res,200,{leaderboard:await leaderboard()});

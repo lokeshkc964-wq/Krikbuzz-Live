@@ -9,11 +9,13 @@
   },
   "scripts": {
     "start": "node --env-file-if-exists=.env server-mobile.mjs",
+    "test:redis": "node --test test/redis.test.mjs",
     "test": "node --test test/mobile.test.mjs"
   },
   "dependencies": {
     "pg": "^8.23.1",
     "redis": "^6.4.0",
-    "web-push": "^4.0.0"
+    "web-push": "^4.0.0",
+    "ws": "8.23.4"
   }
 }
