@@ -1,3 +1,4 @@
+import {makeAlerts} from './wicket-push.mjs';
 import {localLine} from './commentary.mjs';
 import http from 'node:http';
 import {openStorage} from './storage.mjs';
@@ -304,7 +305,9 @@ if(result.completedRuns!==null){
 if(result.inningsEnd)ended={cycle:state.cycle,innings,score:structuredClone(s)};
 state.seq++;b={type:'ball',matchId:'demo',seq:state.seq,cycle:state.cycle,innings,over,ball:ballNo,legal,runs,wicket,extra:v.extra||null,batter:player,timestamp:Date.now(),score:{runs:s.runs,wickets:s.wickets,overs:`${Math.floor(s.legalBalls/6)}.${s.legalBalls%6}`,legalBalls:s.legalBalls,runRate:s.legalBalls?+(s.runs*6/s.legalBalls).toFixed(2):0},state:overview(state)};initialCommentary(b);
 await db.prepare('INSERT INTO balls(seq,body,commentary) VALUES(?,?,?)').run(b.seq,packDelivery(b),b.commentary);await setSetting('state',JSON.stringify(state));await db.exec('COMMIT');publish(state);}catch(e){await db.exec('ROLLBACK');throw e;}
-broadcast(b);if(settled)broadcast({type:'leaderboard',leaderboard:await leaderboard()});void addCommentary(b).catch(e=>console.error('Commentary error',e.name));if(ended)void inningsSummary(ended.cycle,ended.innings,ended.score).catch(e=>console.error('Summary error',e.name));return b;});}
+broadcast(b);
+if(b.wicket&&alerts)setImmediate(()=>alerts.publish(b).catch(()=>console.warn('Wicket push unavailable')));
+if(settled)broadcast({type:'leaderboard',leaderboard:await leaderboard()});void addCommentary(b).catch(e=>console.error('Commentary error',e.name));if(ended)void inningsSummary(ended.cycle,ended.innings,ended.score).catch(e=>console.error('Summary error',e.name));return b;});}
 function passwordHash(p,salt=randomBytes(16).toString('hex')){return salt+':'+scryptSync(p,salt,64).toString('hex');}
 function checkPassword(p,h){const [salt,hash]=h.split(':');return timingSafeEqual(Buffer.from(hash,'hex'),Buffer.from(passwordHash(p,salt).split(':')[1],'hex'));}
 const enc=x=>Buffer.from(JSON.stringify(x)).toString('base64url');
@@ -383,9 +386,24 @@ async function answer(question){
   if(selected==='REFUSE')return refuse;
   return f[key];
 }
+const alerts=await makeAlerts(db).catch(()=>{
+  console.error('Web Push unavailable. Check the VAPID pair, contact and database permissions.');
+  return null;
+});
+console.log('Wicket push',alerts?'enabled':'disabled');
 const mime={'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json','.svg':'image/svg+xml'};
 const staticFiles={'/':'index.html','/index.html':'index.html','/style.css':'style.css','/app.js':'app.js','/sw.js':'sw.js','/manifest.json':'manifest.json','/icon.svg':'icon.svg'};
 const server=http.createServer(async(req,res)=>{try{const url=new URL(req.url,'http://localhost'),path=url.pathname,m=req.method;
+if(m==='GET'&&path==='/api/push/config')return send(res,200,{publicKey:alerts?.publicKey||null});
+if(m==='POST'&&(path==='/api/push/subscribe'||path==='/api/push/unsubscribe')){
+  if(!alerts)return err(res,503,'Push unavailable');
+  const off=path==='/api/push/unsubscribe';
+  const u=off?null:await auth(req,res);
+  if(!off&&!u)return;
+  const status=await alerts.change(await body(req),u,off);
+  if(status!==200)return err(res,status,status===429?'Five devices already registered':'Unsupported push subscription');
+  return send(res,200,{enabled:!off});
+}
 if(m==='GET'&&path==='/api/health')return send(res,200,{status:'ok'});
 if(m==='POST'&&(path==='/api/auth/signup'||path==='/api/auth/login')){const b=await body(req);const email=typeof b.email==='string'?b.email.trim().toLowerCase():'',password=b.password; if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>254||typeof password!=='string'||password.length<8||password.length>128)return err(res,400,'Valid email and password (8–128 characters) required');let u=await db.prepare('SELECT * FROM users WHERE email=?').get(email);if(path.endsWith('signup')){const name=typeof b.name==='string'?b.name.trim():'';if(!name||name.length>50)return err(res,400,'Name required (1–50 characters)');if(u)return err(res,409,'Email already registered');u={id:randomUUID(),email,name,role:'fan'};const inserted=await db.prepare('INSERT INTO users VALUES(?,?,?,?,?) ON CONFLICT(email) DO NOTHING').run(u.id,email,name,passwordHash(password),'fan');if(!inserted.changes)return err(res,409,'Email already registered');return send(res,201,{token:token(u),user:publicUser(u)});}if(!u||!checkPassword(password,u.hash))return err(res,401,'Invalid credentials');return send(res,200,{token:token(u),user:publicUser(u)});}
 if(m==='GET'&&path==='/api/matches')return send(res,200,{matches:[overview()]});

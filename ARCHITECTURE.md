@@ -26,6 +26,13 @@ The simulator, API, writer and hub share one process. The browser never receives
 
 ```mermaid
 erDiagram
+    users ||--o{ wicket_devices : registers
+    wicket_devices {
+        text endpoint PK
+        text user_id FK
+        text auth_key
+        text device_key
+    }
     users ||--o{ predictions : makes
     users ||--o{ chat : sends
     users {
@@ -69,7 +76,7 @@ erDiagram
     }
 ```
 
-The diagram shows the two enforced foreign keys. The remaining links use match identifiers in code. A cycle is one game in the looping demo. The delivery JSON contains the cycle, innings and over. These identify the predictions to settle. A summary covers one cycle and innings. Chat belongs to the single demo stream and is retained across cycles.
+The diagram shows the enforced foreign keys. The remaining links use match identifiers in code. A cycle is one game in the looping demo. The delivery JSON contains the cycle, innings and over. These identify the predictions to settle. A summary covers one cycle and innings. Chat belongs to the single demo stream and is retained across cycles.
 
 The four prediction key fields together prevent duplicate picks. Points remain null until settlement. The leaderboard aggregates these points per fan for the current cycle. The settings table holds the latest match state, saved wording choices and other runtime settings. The model_calls table records commentary request times in milliseconds for the rolling budget.
 
@@ -116,6 +123,10 @@ The question API recognizes supported whole questions. It computes statistics fr
 ## Request limits
 
 A single writer restores usage timestamps at startup and serializes reservations. The last 60 seconds can contain up to eight calls. Commentary and summaries stop requesting external calls after four total calls in that window. Questions and chat can still use the remaining slots. A rolling 24-hour cap of 90 calls also applies. Failed attempts count. Provider limits on tokens and usage by other clients are independent.
+
+## Wicket delivery
+
+When Web Push is configured, the server creates the wicket_devices table. Treat subscription endpoints and device keys as private. Signed-in fans can register up to five devices each. The browser can remove its own endpoint with its subscription auth value even after logout. After a wicket is committed and broadcast, a background task sends encrypted notifications to supported push providers. Each wicket uses up to five concurrent sends and a 60-second message lifetime. Responses 404 and 410 remove stale registrations. Delivery is best effort. There is no persistent retry queue.
 
 ## Scaling and operations
 

@@ -35,7 +35,7 @@ To verify roles locally, send the email and password as JSON to `POST /api/auth/
 | M7 · Usability | Mobile layout, keyboard focus, named dialogs and status messages. | Test Tab, Enter and Escape. Browser accessibility checks do not establish compatibility with every screen reader. |
 | G1 · Redis | Planned. The deployed hub runs on one instance. | Do not run multiple writers against the same database. |
 | G2 · Highlights | Three computed facts per completed innings. Optional AI ordering requires a connected fan and available quota. | Check **Innings highlights** after an innings ends. |
-| Bonus · Wickets | Partial. Alerts require a connected page in the background. | Allow notifications, switch tabs and wait for a wicket. Closed-page push is pending. |
+| Bonus · Wickets | Web Push with VAPID when configured. Otherwise alerts require a connected background tab. | Follow the device test below. Verify closed-tab delivery on your browser. |
 | Bonus · Offline | The PWA retains the last saved scorecard. | Load online, wait for a score, then go offline and reload. |
 | Bonus · Voice | Speech input uses browser recognition when supported. | Allow microphone access and use **Speak your question**. Typed input remains available. |
 
@@ -95,6 +95,16 @@ Other read endpoints: /api/matches/demo, /api/matches/demo/chat, /api/matches/de
 
 WebSocket events besides ball: commentary (with seq and source), leaderboard, chat, summary. Consumers should inspect the type field. Add `&report=1` to the WebSocket URL to receive a caught-up event with since and through after replay. Review recovered deliveries shows that interval. Select any played over in Analytics to open its history.
 
+## Wicket alerts
+
+Use HTTPS or localhost. Install dependencies including `web-push` 4. Set a matching `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` on the server. Keep the private key out of Git and use a stable pair across deployments. Set `VAPID_SUBJECT` to a public contact URL or mailto URI. The default is the repository URL. Look for `Wicket push enabled` at startup. The public config endpoint returns only the public key.
+
+1. Sign in on a supported browser and choose **Wicket alerts**. Allow notifications. If an older tab-only preference is active, switch it off first.
+2. Confirm **Push alerts on**. Close the site tab, keep the browser running and wait for a wicket while the simulator is active. Click the notification to return to the match.
+3. Click **Push alerts on** to opt out. This is a device preference. Signing out alone does not switch it off. On shared devices, disable alerts before leaving.
+
+Browser or OS policies can delay or suppress delivery. **Tab alerts on** indicates the connected-page fallback. Automated tests simulate notification delivery. A live device test is still needed.
+
 ## Real LLM setup
 Provide a provider's **chat-completions endpoint** in LLM_URL, an allowed model in LLM_MODEL and private key in LLM_API_KEY. These are server-only. The app sends a standard chat-completions request with Authorization: Bearer and messages.
 - Without working credentials, deterministic match-data fallback keeps scoring and chat usable. The fallback is not claimed as an LLM.
@@ -141,7 +151,7 @@ Keep exactly one simulator and application instance. Provision disk for the reta
 
 - The server stores new deliveries in a compact format and reconstructs earlier scorecards during replay. See [storage and replay details](ARCHITECTURE.md). Back up the database before changing storage formats.
 - The simulator runs on one instance. Scaling to multiple instances would require a shared event stream and one authoritative simulator.
-- A previously loaded scorecard is available offline. Voice input needs browser support and microphone permission. Wicket alerts require permission and a connected page in the background. Closing the page stops these alerts.
+- A previously loaded scorecard is available offline. Voice input needs browser support and microphone permission. Web Push requires permission, a supported browser and an awake match simulator. The tab-only fallback stops when you close the page.
 - The commentary source field identifies local generation, a cached model choice or a fresh model choice. An external request is not made for every ball.
 
 ## Three-line project description

@@ -162,7 +162,58 @@ document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
 $('theme').onclick=()=>{document.body.classList.toggle('light');localStorage.setItem('kb-theme',document.body.classList.contains('light')?'light':'dark');};
 if(localStorage.getItem('kb-theme')==='light')document.body.classList.add('light');
 if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
-if('Notification'in window&&'serviceWorker'in navigator){const alerts=$('wicket-alerts');alerts.hidden=false;const update=()=>alerts.textContent=localStorage.getItem('kb-alerts')==='yes'?'Alerts on':'Wicket alerts';update();alerts.onclick=async()=>{if(localStorage.getItem('kb-alerts')==='yes'){localStorage.removeItem('kb-alerts');update();return;}try{const permission=await Notification.requestPermission();if(permission==='granted'){localStorage.setItem('kb-alerts','yes');update();notify('Wicket alerts enabled while connected');}else notify('Notification permission not granted');}catch{notify('Alerts unavailable in this browser');}};}
+async function setupWicketAlerts(){
+  if(!('Notification' in window && 'serviceWorker' in navigator))return;
+  const button=$('wicket-alerts');
+  const local=()=>localStorage.getItem('kb-alerts')==='yes';
+  let sub=null,reg,key;
+  function refresh(){
+    const enabled=!!sub||local();
+    button.setAttribute('aria-pressed',String(enabled));
+    button.textContent=sub?'Push alerts on':local()?'Tab alerts on':'Wicket alerts';
+    button.hidden=false;
+  }
+  try{
+    if('PushManager' in window){
+      key=(await api('/api/push/config')).publicKey;
+      reg=await navigator.serviceWorker.ready;
+      sub=await reg.pushManager.getSubscription();
+      if(sub)localStorage.removeItem('kb-alerts');
+    }
+  }catch{notify('Could not check push settings. Reload to retry.');return;}
+  refresh();
+  button.onclick=async()=>{
+    button.disabled=true;
+    try{
+      if(sub){
+        await api('/api/push/unsubscribe',{method:'POST',body:sub.toJSON()});
+        await sub.unsubscribe();
+        sub=null;
+        notify('Wicket alerts off');
+      }else if(local()){
+        localStorage.removeItem('kb-alerts');
+        notify('Tab alerts off');
+      }else{
+        if(key&&!session){openAuth();return;}
+        if(await Notification.requestPermission()!=='granted'){notify('Allow notifications in browser settings');return;}
+        if(key){
+          const bytes=Uint8Array.from(atob(key.replace(/-/g,'+').replace(/_/g,'/')+'='),c=>c.charCodeAt(0));
+          const pending=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:bytes});
+          try{await api('/api/push/subscribe',{method:'POST',body:pending.toJSON()});}
+          catch(e){await pending.unsubscribe();throw e;}
+          sub=pending;
+          notify('Wicket push enabled on this device');
+        }else{
+          localStorage.setItem('kb-alerts','yes');
+          notify('Alerts enabled only while this tab stays connected');
+        }
+      }
+    }catch(e){notify(e.message||'Unable to change wicket alerts');}
+    finally{refresh();button.disabled=false;}
+  };
+}
+void setupWicketAlerts();
+
 
 let previousTarget='', query, before, requestId=0, recoveryRange;
 function showRecovery(since, through){

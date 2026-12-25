@@ -411,3 +411,96 @@ test('mixed legacy and compact deliveries rebuild exact snapshots after restart'
   const history=(await request(app.base,base+'history?cycle=1')).json.balls;
   assert.deepEqual(history,all.slice(0,15).reverse().map(({state,...b})=>b));
 });
+
+import * as wp from 'web-push';
+import {randomBytes} from 'node:crypto';
+import {makeAlerts} from '../wicket-push.mjs';
+import {openStorage} from '../storage.mjs';
+function pushTestData(){
+  const pair=wp.generateVAPIDKeys();
+  return {env:{VAPID_PUBLIC_KEY:pair.publicKey,VAPID_PRIVATE_KEY:pair.privateKey},
+    sub:{endpoint:'https://fcm.googleapis.com/fcm/send/test-only',
+    keys:{p256dh:wp.generateVAPIDKeys().publicKey,auth:randomBytes(16).toString('base64url')}}};
+}
+test('Web Push config, fan signup, provider restriction and opt-out',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'kb-webpush-'));
+  const {env,sub}=pushTestData();
+  const app=await start(dir,false,env);
+  t.after(async()=>{await stop(app.child);await rm(dir,{recursive:true,force:true});});
+  const call=(...args)=>request(app.base,...args);
+  assert.deepEqual((await call('/api/push/config')).json,{publicKey:env.VAPID_PUBLIC_KEY});
+  const path='/api/push/subscribe';
+  assert.equal((await call(path,sub)).status,401);
+  const {token}=(await call('/api/auth/signup',{name:'Fan',email:'fan@example.net',password:'test-password'})).json;
+  assert.equal((await call(path,{...sub,endpoint:'https://example.net/private'},token)).status,400);
+  assert.equal((await call(path,sub,token)).status,200);
+  assert.equal((await call('/api/push/unsubscribe',sub)).status,200);
+});
+test('Only wickets notify, with encrypted payload, durable devices and expired device cleanup',async t=>{
+  const {env,sub}=pushTestData();
+  const dir=await mkdtemp(join(tmpdir(),'kb-device-'));
+  const previous=process.env.DATABASE_URL;
+  const open=async()=>{
+    process.env.DATABASE_URL='';
+    const old=process.env.REQUIRE_POSTGRES;
+    process.env.REQUIRE_POSTGRES='0';
+    try{return await openStorage(dir);}
+    finally{
+      if(previous===undefined)delete process.env.DATABASE_URL;else process.env.DATABASE_URL=previous;
+      if(old===undefined)delete process.env.REQUIRE_POSTGRES;else process.env.REQUIRE_POSTGRES=old;
+    }
+  };
+  let db=await open();
+  t.after(async()=>{await db.close();await rm(dir,{recursive:true,force:true});});
+  await db.exec("CREATE TABLE users(id TEXT PRIMARY KEY);INSERT INTO users VALUES('test')");
+  let sent=0;
+  const send=async(s,payload,options)=>{
+    const details=wp.generateRequestDetails(s,payload,options);
+    assert.ok(details.body.length>0);
+    assert.equal(JSON.parse(payload).seq,12);
+    sent++;
+    if(sent===2)throw Object.assign(Error(),{statusCode:410});
+  };
+  let a=await makeAlerts(db,env,send);
+  await a.change(sub,{id:'test'});await a.change(sub,{id:'test'});
+  await db.close();db=await open();a=await makeAlerts(db,env,send);
+  await a.publish({wicket:false});assert.equal(sent,0);
+  const b={wicket:true,seq:12,cycle:1,batter:'Fan',score:{runs:10,wickets:1,overs:'1.1'}};
+  await a.publish(b);assert.equal(sent,1);
+  await a.publish(b);await a.publish(b);assert.equal(sent,2);
+});
+test('Service worker shows one wicket and opens the app on click with no tabs',async()=>{
+  const {readFile}=await import('node:fs/promises');
+  const events={},shown=[],opened=[];
+  const worker={addEventListener:(k,fn)=>events[k]=fn,
+    registration:{showNotification:(...args)=>shown.push(args)},
+    clients:{matchAll:async()=>[],openWindow:url=>opened.push(url)}};
+  new Function('self',await readFile(new URL('../public-mobile/sw.js',import.meta.url),'utf8'))(worker);
+  let work;
+  const waitUntil=p=>work=p;
+  events.push({waitUntil,data:{json:()=>({title:'Wicket',seq:42,body:'Test'})}});await work;
+  assert.equal(shown.length,1);assert.equal(shown[0][1].tag,'wicket-42');
+  events.notificationclick({waitUntil,notification:{close(){}}});await work;
+  assert.deepEqual(opened,['/']);
+});
+test('Alert button asks permission on click and registers and removes the browser device',async()=>{
+  const {readFile}=await import('node:fs/promises');
+  const source=await readFile(new URL('../public-mobile/app.js',import.meta.url),'utf8');
+  const ui=source.slice(source.indexOf('async function setupWicketAlerts'),source.indexOf('void setupWicketAlerts();'));
+  const {env,sub}=pushTestData();
+  const button={setAttribute(){}},calls=[];
+  let removed=false;
+  const manager={getSubscription:async()=>null,subscribe:async opts=>{
+    assert.equal(opts.userVisibleOnly,true);
+    assert.equal(Buffer.from(opts.applicationServerKey).toString('base64url'),env.VAPID_PUBLIC_KEY);
+    return {toJSON:()=>sub,unsubscribe:async()=>removed=true};
+  }};
+  const setup=new Function('window','navigator','Notification','$','api','session','localStorage','notify',ui+'return setupWicketAlerts()');
+  await setup({Notification:{},PushManager:{}},{serviceWorker:{ready:Promise.resolve({pushManager:manager})}},
+    {requestPermission:async()=>'granted'},()=>button,async(path,opts)=>{
+      calls.push(path);if(opts)assert.deepEqual(opts.body,sub);return {publicKey:env.VAPID_PUBLIC_KEY};
+    },{token:'fake'},{getItem:()=>null},()=>{});
+  await button.onclick();assert.equal(button.textContent,'Push alerts on');
+  await button.onclick();assert.ok(removed);assert.equal(button.textContent,'Wicket alerts');
+  assert.deepEqual(calls,['/api/push/config','/api/push/subscribe','/api/push/unsubscribe']);
+});
