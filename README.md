@@ -181,3 +181,10 @@ Krikbuzz Live streams a simulated T20 match to multiple fans and replays missed 
 Fans explore interactive over charts, ask questions by voice or text, chat and predict the next over.  
 Node.js and PostgreSQL store match history. Redis Pub/Sub supports cross-instance delivery, ordered replay and publisher loss detection.
 
+
+### Hosting status update - 25 December 2026
+
+- The secondary Redis gateway has been resumed.
+- Primary and secondary health endpoints both returned status ok.
+- Both services are enabled on Render.
+- Free hosting limits and cold starts may affect availability.
