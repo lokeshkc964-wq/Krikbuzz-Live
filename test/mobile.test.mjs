@@ -13,6 +13,25 @@ async function request(base,path,body,token){const r=await fetch(base+path,{meth
 function openWS(ws,since){return new Promise((resolve,reject)=>{const w=new WebSocket(ws+'/ws?matchId=demo&since='+since),received=[];w.addEventListener('message',e=>received.push(JSON.parse(e.data)));w.addEventListener('open',()=>resolve({w,received}),{once:true});w.addEventListener('error',reject,{once:true});});}
 async function waitFor(fn,ms=1500){const t=Date.now();while(!fn()){if(Date.now()-t>ms)throw Error('Timeout waiting for condition');await sleep(5);}}
 async function stop(child){if(child.exitCode!==null)return;child.kill('SIGTERM');await once(child,'exit');}
+test('HEAD monitoring matches GET headers for the homepage and health endpoint',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'krikbuzz-head-'));
+  let app;
+  t.after(async()=>{if(app)await stop(app.child);await rm(dir,{recursive:true,force:true});});
+  app=await start(dir);
+  for(const path of ['/','/api/health']){
+    const get=await fetch(app.base+path);
+    const head=await fetch(app.base+path,{method:'HEAD'});
+    assert.equal(get.status,200);
+    assert.equal(head.status,200);
+    for(const name of ['content-type','cache-control','x-content-type-options'])
+      assert.equal(head.headers.get(name),get.headers.get(name));
+    assert.equal(await head.text(),'');
+    if(path==='/')assert.match(await get.text(),/Krikbuzz/i);
+    else assert.deepEqual(await get.json(),{status:'ok'});
+  }
+  assert.equal((await fetch(app.base+'/missing',{method:'HEAD'})).status,404);
+});
+
 test('full contract, auth, score integrity, prediction settlement, chat and 50-client fanout/replay',async t=>{
 const dir=await mkdtemp(join(tmpdir(),'krikbuzz-test-'));let app;const sockets=[];
 t.after(async()=>{for(const w of sockets)w.close();if(app)await stop(app.child);await rm(dir,{recursive:true,force:true});});
