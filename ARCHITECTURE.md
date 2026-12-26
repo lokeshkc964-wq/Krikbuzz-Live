@@ -2,7 +2,12 @@
 
 ## System diagram
 
-```mermaid
+![Krikbuzz Live system architecture](docs/Krikbuzz-System.png)
+
+<details>
+<summary>View Mermaid source</summary>
+
+```text
 flowchart TD
     Fan["Mobile or desktop browser"] -->|HTTP requests| API["Node.js API"]
     Fan -->|Last sequence on reconnect| Hub["WebSocket hub"]
@@ -20,11 +25,18 @@ flowchart TD
     API -->|Moderation and selected questions| Model
 ```
 
+</details>
+
 The simulator, API, writer and hub share one process. The browser never receives database credentials or the model key. A delivery can reach fans before the model responds.
 
 ## Data model
 
-```mermaid
+![Krikbuzz Live database tables and relationships](docs/Krikbuzz-Data-Model.png)
+
+<details>
+<summary>View Mermaid source</summary>
+
+```text
 erDiagram
     users ||--o{ wicket_devices : registers
     wicket_devices {
@@ -75,6 +87,8 @@ erDiagram
         bigint at
     }
 ```
+
+</details>
 
 The diagram shows the enforced foreign keys. The remaining links use match identifiers in code. A cycle is one game in the looping demo. The delivery JSON contains the cycle, innings and over. These identify the predictions to settle. A summary covers one cycle and innings. Chat belongs to the single demo stream and is retained across cycles.
 
